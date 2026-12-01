@@ -3,6 +3,8 @@
 A terminal tool to compare and sync folders using saved profiles.  
 Source is always treated as the **correct version**. Target is brought in line with it.
 
+> **AI disclosure:** This software was built with AI assistance under human design and review. Found a problem? Please report it.
+
 Available in two modes:
 - **CLI** (`mcru`) — command-line interface for scripting and automation
 - **TUI** (`mcru-tui`, `mcrui`) — interactive terminal interface
@@ -12,6 +14,8 @@ Available in two modes:
 ---
 
 ## Install
+
+Requires Python 3.10 or later and pip.
 
 ```bash
 cd mc-recipe-updater
