@@ -446,8 +446,10 @@ entry points remain flat and unchanged.
 ```bash
 pip install pyinstaller
 pyinstaller --onefile cli.py --name mcru
-# Output: dist/mcru  — single binary, no Python required
+# Output: dist/mcru (dist/mcru.exe on Windows) - one file, no separate Python installation needed
 ```
+
+This command does not specify the bundled mapping presets; they are required to seed or reset presets.
 
 **Requirements:**
 - Python >= 3.10
