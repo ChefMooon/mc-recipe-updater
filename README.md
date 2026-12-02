@@ -5,6 +5,8 @@ Source is always treated as the **correct version**. Target is brought in line w
 
 > **AI disclosure:** This software was built with AI assistance under human design and review. Found a problem? Please report it.
 
+![mcru terminal UI](docs/images/tui-profiles.svg)
+
 Available in two modes:
 - **CLI** (`mcru`) — command-line interface for scripting and automation
 - **TUI** (`mcru-tui`, `mcrui`) — interactive terminal interface
@@ -54,6 +56,8 @@ mcru quick ./src ./dist --dry-run
 ---
 
 ## Commands
+
+![mcru sync preview](docs/images/cli-sync-preview.svg)
 
 > Full flag and option reference: [docs/commands.md](docs/commands.md)
 
@@ -161,6 +165,8 @@ pip install -e .
 ```
 
 Changes to source take effect immediately without reinstalling.
+
+`python scripts/capture_readme_screenshots.py` regenerates the README images (run after a visible change to the terminal UI or command output).
 
 ---
 

@@ -18,6 +18,8 @@ mc-recipe-updater (`mcru`) is a Python CLI and Textual TUI for comparing and syn
 
 The manifest `setup.py` defines console scripts `mcru`, `mcru-tui`, and `mcrui`; it does not define test or lint scripts. Use the [README](README.md) development setup to create and activate `venv` and install the package. Always test in the virtual environment. Check `mcru --help` and relevant `mcru <command> --help` for CLI changes, and run focused existing tests and appropriate regression checks using the available test environment. Exercise TUI changes against the screen standards and report checks not run.
 
+`python scripts/capture_readme_screenshots.py` regenerates the README images; run after a visible change to the terminal UI or command output.
+
 ## Documentation index
 
 - [README](README.md): setup, usage, development and data locations.
