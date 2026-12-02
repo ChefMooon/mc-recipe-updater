@@ -3,6 +3,8 @@
 
 mc-recipe-updater (`mcru`) is a Python CLI and Textual TUI for comparing and synchronizing folders from an authoritative source to a target. Python 3.10 or later is required.
 
+Before planning or implementing a change, read VISION.md (and STRATEGY.md if present) and check the change against its aligns and resist tests. If a change conflicts with them, stop and ask the owner. When this file changes, keep it consistent with VISION.md.
+
 ## Project boundaries
 
 - `cli.py` defines Click commands; `syncer.py` handles comparison and sync; `config.py`, `backup.py`, `registry.py`, and `reporter.py` manage configuration, backups, parsers and reports. `tui/` contains the interactive interface; `mcru_resources/` contains packaged defaults; `tests/` holds automated tests.
@@ -22,8 +24,10 @@ The manifest `setup.py` defines console scripts `mcru`, `mcru-tui`, and `mcrui`;
 
 ## Documentation index
 
+- [Vision](VISION.md): project principles and tests for proposed changes.
+- [Strategy](STRATEGY.md): current priorities and deferred work.
 - [README](README.md): setup, usage, development and data locations.
-- [Architecture](docs/architecture.md): modules, flows, sync and configuration contracts.
+- [Architecture](docs/ARCHITECTURE.md): modules, flows, sync and configuration contracts.
 - [Command reference](docs/commands.md): CLI syntax and flags.
 - [Profiles](docs/profiles.md), [suites](docs/suites.md): saved configurations and multi-profile runs.
 - [Folder mapping](docs/folder-mapping.md), [mapping presets](docs/mapping-presets.md): routing and preset behavior.

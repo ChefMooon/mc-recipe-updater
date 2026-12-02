@@ -11,7 +11,7 @@ Available in two modes:
 - **CLI** (`mcru`) — command-line interface for scripting and automation
 - **TUI** (`mcru-tui`, `mcrui`) — interactive terminal interface
 
-> **Docs:** [Architecture & full reference](docs/architecture.md) · [TUI Reference](docs/tui.md) · [Command Reference](docs/commands.md) · [Folder Mapping](docs/folder-mapping.md) · [Suites](docs/suites.md) · [Reports](docs/reports.md)
+> **Docs:** [Architecture & full reference](docs/ARCHITECTURE.md) · [TUI Reference](docs/tui.md) · [Command Reference](docs/commands.md) · [Folder Mapping](docs/folder-mapping.md) · [Suites](docs/suites.md) · [Reports](docs/reports.md)
 
 ---
 
@@ -107,7 +107,7 @@ mcru profile add myproject ./src ./dist \
   --parser normalize_line_endings
 ```
 
-To add a custom parser, see the [architecture reference](docs/architecture.md#registrypy--parser-registry).
+To add a custom parser, see the [architecture reference](docs/ARCHITECTURE.md#registrypy--parser-registry).
 
 ---
 
@@ -147,7 +147,7 @@ All user data lives under `~/.mcru/`, created automatically on first run.
 >
 > To reset all mcru user data, including profiles, suites, reports, backups, and custom presets: `mcru config reset`. This is destructive; copy anything you want to keep first.
 
-For module details and data flow, see the [architecture reference](docs/architecture.md).
+For module details and data flow, see the [architecture reference](docs/ARCHITECTURE.md).
 
 ---
 

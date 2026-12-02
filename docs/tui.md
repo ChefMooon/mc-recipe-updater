@@ -526,7 +526,7 @@ TUI reads from the same `~/.mcru/` directory as CLI. No separate TUI configurati
 
 ## See Also
 
-- [docs/architecture.md](architecture.md) — Overall program architecture and data flow
+- [docs/ARCHITECTURE.md](ARCHITECTURE.md) — Overall program architecture and data flow
 - [docs/commands.md](commands.md) — CLI reference (profiles, suites, runs, config)
 - [docs/folder-mapping.md](folder-mapping.md) — Mapping presets detailed reference
 - [README.md](../README.md) — Quick start and overview
