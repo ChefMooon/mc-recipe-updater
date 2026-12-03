@@ -443,13 +443,14 @@ both wheel and source distributions. Application modules and console-script
 entry points remain flat and unchanged.
 
 **Standalone binary (optional):**
-```bash
-pip install pyinstaller
-pyinstaller --onefile cli.py --name mcru
-# Output: dist/mcru (dist/mcru.exe on Windows) - one file, no separate Python installation needed
+On Windows, from an activated virtual environment with the project installed:
+
+```powershell
+python -m pip install pyinstaller
+python -m PyInstaller --noconfirm --clean --distpath "$env:TEMP\mcru-packaging-dist" --workpath "$env:TEMP\mcru-packaging-build" mcru.spec
 ```
 
-This command does not specify the bundled mapping presets; they are required to seed or reset presets.
+The spec produces independent one-file `mcru.exe` (CLI) and `mcru-tui.exe` (TUI) executables in the chosen dist directory. It bundles the default mapping presets and TUI splash asset. This build was validated on Windows; other platforms are not covered by this command.
 
 **Requirements:**
 - Python >= 3.10
