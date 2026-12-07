@@ -1637,5 +1637,13 @@ def backup_prune(keep, pinned, dry_run):
         click.echo(f"✅  Pruned {deleted} backup(s).")
 
 
-if __name__ == "__main__":
+def main():
+    """Run the CLI with lossless escapes for characters a stream cannot encode."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure") and not stream.isatty():
+            stream.reconfigure(errors="backslashreplace")
     cli()
+
+
+if __name__ == "__main__":
+    main()

@@ -4,6 +4,12 @@ A running log of bugs that were diagnosed and fixed. Kept for future reference a
 
 ---
 
+## [2026-12-02] Redirected Windows CLI output failed on Unicode
+
+Redirected output on a legacy Windows code page raised UnicodeEncodeError for decorative symbols. The CLI entry point now uses backslash escapes for characters that redirected stdout or stderr cannot encode, without changing the stream encoding or interactive console behavior. Affected: `cli.main` and the `mcru` entry point in `setup.py`.
+
+---
+
 ## [2026-02-27] Forge/NeoForge Conflict Error Triggered by Multi-Namespace Mods
 
 ### Symptom

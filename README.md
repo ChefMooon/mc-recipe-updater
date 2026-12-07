@@ -15,6 +15,8 @@ Available in two modes:
 
 ---
 
+When CLI output is redirected, characters unsupported by the output encoding are written as Unicode escape sequences. Interactive console output is unchanged.
+
 ## Install
 
 Requires Python 3.10 or later and pip.

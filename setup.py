@@ -15,7 +15,7 @@ setup(
             # After: pip install -e .
             # CLI: mcru <command> from anywhere
             # TUI: mcru-tui for interactive mode
-            "mcru=cli:cli",
+            "mcru=cli:main",
             "mcru-tui=tui.main:run",
             "mcrui=tui.main:run",  # Alias for TUI
         ],

@@ -2,6 +2,8 @@
 
 Full flag and option reference for every `mcru` command.
 
+Redirected output uses Unicode escape sequences for characters the output stream cannot encode; interactive console output is unchanged.
+
 ---
 
 ## Commands
