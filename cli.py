@@ -40,6 +40,7 @@ from config import (
     DEFAULT_MAPPING_FILE,
     GlobalConfig,
     read_bundled_mapping_presets,
+    _targets_overlap,
 )
 from syncer import MCRU, SyncBlocked
 from backup import BackupManager, BACKUPS_DIR
@@ -59,7 +60,22 @@ _RESULT_MUTATION_KEYS = ("added", "updated", "removed", "dirs_added", "dirs_remo
 
 
 class _BackupAborted(Exception):
-    """Internal signal when the user declines to continue after a backup error."""
+    """Internal signal when backup creation fails and stops the run."""
+
+
+def _find_target_clashes(member_targets: list[tuple[str, str]]) -> dict[str, list[str]]:
+    """Return {member_name: [other_names]} for members with equal or nested targets."""
+    resolved = [(name, Path(target).resolve()) for name, target in member_targets]
+    clashes: dict[str, list[str]] = {}
+    for i, (name_a, path_a) in enumerate(resolved):
+        for j, (name_b, path_b) in enumerate(resolved):
+            if i == j:
+                continue
+            if _targets_overlap(path_a, path_b):
+                clashes.setdefault(name_a, [])
+                if name_b not in clashes[name_a]:
+                    clashes[name_a].append(name_b)
+    return clashes
 
 
 def _result_outcome(results: dict) -> str:
@@ -1086,6 +1102,13 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
         if allow_removals is not None or allow_adds is not None:
             raise click.UsageError("--allow-removals and --allow-adds cannot be used with a suite.")
 
+        if (source or target) and len(suite["profiles"]) > 1:
+            click.echo(
+                "❌  BLOCKED (suite_override): --source and --target cannot be used on a suite "
+                "with more than one profile."
+            )
+            raise click.exceptions.Exit(4)
+
         mode_label = "DRY RUN" if dry_run else "LIVE"
         click.echo(f"\n🗂️  Running suite  : {profile}")
         click.echo(f"    Profiles      : {len(suite['profiles'])}")
@@ -1094,10 +1117,29 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
         if not suite["profiles"]:
             click.echo("⚠️  Suite has no profiles. Add some with 'mcru suite add-profile'.")
 
+        # Pre-resolve every member's final target to detect same or nested target clashes.
+        member_targets: list[tuple[str, str]] = []
+        for pname in suite["profiles"]:
+            pcfg = cm.get_profile(pname)
+            if pcfg is None:
+                continue
+            resolved_target = target if target else pcfg["target"]
+            member_targets.append((pname, resolved_target))
+        target_clashes = _find_target_clashes(member_targets)
+
         runs = []
         skipped_members = []
         failed_members = []
-        for pname in suite["profiles"]:
+        created_backup_ids: list[str] = []
+        suite_members = list(suite["profiles"])
+        for idx, pname in enumerate(suite_members):
+            if pname in target_clashes:
+                others = ", ".join(target_clashes[pname])
+                reason = f"BLOCKED (target_clash): Target overlaps with {others}"
+                click.echo(f"  ⚠️  {pname}: {reason} — skipping.")
+                skipped_members.append((pname, reason))
+                continue
+
             pcfg = cm.get_profile(pname)
             if pcfg is None:
                 click.echo(f"  ⚠️  Profile '{pname}' not found — skipping.")
@@ -1144,26 +1186,28 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
                 continue
 
             # Create backup in before_write only when the run is live and not blocked
-            backup_state = {"id": None, "aborted": False, "reason": None}
+            backup_state = {"id": None, "reason": None}
 
             def _suite_before_write(target_dir=pcfg["target"], profile_name=pname, state=backup_state):
                 if not backup_enabled:
                     return
                 try:
-                    state["id"] = bm.create_backup(target_dir, profile_name)
-                except OSError as err:
-                    click.echo(f"  ⚠️  {profile_name}: Backup failed: {err}")
-                    if not click.confirm("  Continue without backup?", default=True):
-                        click.echo(f"  ❌  Aborted.")
-                        state["aborted"] = True
-                        state["reason"] = f"Backup failed: {err}; user chose not to continue"
-                        raise _BackupAborted(state["reason"])
+                    bid = bm.create_backup(target_dir, profile_name)
+                    state["id"] = bid
+                    if bid:
+                        created_backup_ids.append(bid)
+                except Exception as err:
+                    click.echo(f"  ❌  {profile_name}: Backup failed: {err}")
+                    state["reason"] = f"Backup failed: {err}"
+                    raise _BackupAborted(state["reason"]) from err
 
             try:
                 results = mcru.run(before_write=_suite_before_write if backup_enabled else None)
             except _BackupAborted:
                 skipped_members.append((pname, backup_state["reason"]))
-                continue
+                for remaining_name in suite_members[idx + 1:]:
+                    skipped_members.append((remaining_name, f"Skipped after backup failure for {pname}"))
+                break
             except SyncBlocked as err:
                 click.echo(f"  ⚠️  {pname}: BLOCKED ({err.code}): {err.message} — skipping.")
                 skipped_members.append((pname, f"BLOCKED ({err.code}): {err.message}"))
@@ -1179,14 +1223,15 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
             run_outcome = _result_outcome(results)
             if backup_id:
                 bm.finalize_backup(backup_id, "success" if run_outcome == "success" else "failed")
-                if run_outcome == "success":
-                    bm.rotate_backups(max_backups)
 
             runs.append((pname, pcfg, results))
 
             if (target_changelog or pcfg.get("target_changelog")) and not dry_run:
                 writer = TargetChangelogWriter(pcfg["target"], pname)
                 writer.write(results, pcfg)
+
+        if created_backup_ids:
+            bm.rotate_backups(max_backups, protect_ids=set(created_backup_ids))
 
         outcome = _suite_outcome(runs, skipped_members, failed_members)
         suite_reporter = SuiteReporter(
@@ -1266,11 +1311,9 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
             return
         try:
             backup_state["id"] = bm.create_backup(config["target"], profile)
-        except OSError as err:
+        except Exception as err:
             click.echo(f"❌  Backup failed: {err}")
-            if not click.confirm("Continue without backup?", default=True):
-                click.echo("Aborted.")
-                raise _BackupAborted(str(err))
+            raise _BackupAborted(str(err)) from err
 
     try:
         results = mcru.run(
@@ -1279,7 +1322,7 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
             before_write=_single_before_write if backup_enabled else None,
         )
     except _BackupAborted:
-        return
+        raise click.exceptions.Exit(1)
     except SyncBlocked as err:
         reporter = Reporter(profile, config, err.results, dry_run=False, outcome="blocked")
         reporter.print_summary()
@@ -1298,7 +1341,7 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
     if backup_id:
         bm.finalize_backup(backup_id, "success" if outcome == "success" else "failed")
         if outcome == "success":
-            bm.rotate_backups(max_backups)
+            bm.rotate_backups(max_backups, protect_ids={backup_id})
 
     reporter = Reporter(profile, config, results, dry_run=dry_run, outcome=outcome)
     reporter.print_summary()
@@ -1469,15 +1512,25 @@ def suite_reorder(suite_name, profile_name, position):
 @click.option("--parser", "-p", multiple=True,
               type=click.Choice(list_parsers()))
 @click.option("--mapping", default=None, help="Optional mapping preset name.")
+@click.option("--backup", "backup_override", flag_value=True, default=None, help="Force backup on this run even if globally disabled.")
+@click.option("--no-backup", "backup_override", flag_value=False, default=None, help="Skip backup on this run even if globally enabled.")
 @click.option("--allow-removals", type=click.IntRange(min=0), default=None,
               help="Approve up to N planned file removals when blocked by the safety guard.")
 @click.option("--allow-adds", type=click.IntRange(min=0), default=None,
               help="Approve up to N planned file additions when blocked by the safety guard.")
-def quick(source, target, dry_run, parser, mapping, allow_removals, allow_adds):
+def quick(source, target, dry_run, parser, mapping, backup_override, allow_removals, allow_adds):
     """Quick one-off compare without saving a profile.\n
     Example: mcru quick ./src ./dist --dry-run
     """
     cm = ConfigManager()
+    gc = GlobalConfig()
+    bm = BackupManager()
+    backup_enabled = gc.get("backup.enabled", True)
+    if backup_override is not None:
+        backup_enabled = backup_override
+    backup_enabled = backup_enabled and not dry_run
+    max_backups = gc.get("backup.max_backups", 10)
+
     config = {"source": source, "target": target, "parsers": list(parser)}
     if mapping:
         try:
@@ -1494,16 +1547,41 @@ def quick(source, target, dry_run, parser, mapping, allow_removals, allow_adds):
     except (OSError, ValueError) as err:
         click.echo(f"❌  Invalid sync paths: {err}")
         raise click.exceptions.Exit(1)
+
+    backup_state = {"id": None}
+
+    def _quick_before_write():
+        if not backup_enabled:
+            return
+        try:
+            backup_state["id"] = bm.create_backup(config["target"], "quick")
+        except Exception as err:
+            click.echo(f"❌  Backup failed: {err}")
+            raise _BackupAborted(str(err)) from err
+
     try:
-        results = mcru.run(approve_removals=allow_removals, approve_adds=allow_adds)
+        results = mcru.run(
+            approve_removals=allow_removals,
+            approve_adds=allow_adds,
+            before_write=_quick_before_write if backup_enabled else None,
+        )
+    except _BackupAborted:
+        raise click.exceptions.Exit(1)
     except SyncBlocked as err:
         reporter = Reporter("quick-run", config, err.results, dry_run=False, outcome="blocked")
         reporter.print_summary()
         raise click.exceptions.Exit(4)
     except (OSError, ValueError) as err:
         click.echo(f"❌  Sync failed: {err}")
+        if backup_state["id"]:
+            bm.finalize_backup(backup_state["id"], "failed")
         raise click.exceptions.Exit(1)
+    backup_id = backup_state["id"]
     outcome = _result_outcome(results)
+    if backup_id:
+        bm.finalize_backup(backup_id, "success" if outcome == "success" else "failed")
+        if outcome == "success":
+            bm.rotate_backups(max_backups, protect_ids={backup_id})
     reporter = Reporter("quick-run", config, results, dry_run=dry_run, outcome=outcome)
     reporter.print_summary()
     if outcome != "success" and not (dry_run and outcome == "blocked"):

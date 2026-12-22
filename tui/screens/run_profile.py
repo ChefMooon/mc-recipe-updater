@@ -8,7 +8,7 @@ from textual.screen import Screen, ModalScreen
 from textual.containers import Container, Horizontal, Vertical
 from textual.widgets import Button, Static, ListView, ListItem, Label, Input, Checkbox
 from textual.binding import Binding
-from config import ConfigManager, GlobalConfig
+from config import ConfigManager, GlobalConfig, _targets_overlap
 from backup import BackupManager
 from reporter import Reporter, SuiteReporter, TargetChangelogWriter
 from syncer import MCRU, SyncBlocked, SyncCancelled, _validate_sync_roots
@@ -17,6 +17,21 @@ from tui.utils import ThreadedSyncer
 
 class _SuiteBackupFailed(Exception):
     """Internal signal when backup creation fails inside a suite worker."""
+
+
+def _find_target_clashes(member_targets: list[tuple[str, str]]) -> dict[str, list[str]]:
+    """Return {member_name: [other_names]} for members with equal or nested targets."""
+    resolved = [(name, Path(target).resolve()) for name, target in member_targets]
+    clashes: dict[str, list[str]] = {}
+    for i, (name_a, path_a) in enumerate(resolved):
+        for j, (name_b, path_b) in enumerate(resolved):
+            if i == j:
+                continue
+            if _targets_overlap(path_a, path_b):
+                clashes.setdefault(name_a, [])
+                if name_b not in clashes[name_a]:
+                    clashes[name_a].append(name_b)
+    return clashes
 
 
 class RunBlockedModal(ModalScreen[int | None]):
@@ -837,6 +852,11 @@ class RunProfileScreen(Screen):
             self._set_status("Suite has no profiles.")
             return
         options = self._option_values()
+        if (options.get("source") or options.get("target")) and len(suite.get("profiles", [])) > 1:
+            self._set_status(
+                "BLOCKED (suite_override): Source and target overrides cannot be used on a suite with more than one profile."
+            )
+            return
         prepared_configs = {}
         skipped = []
         for profile_name in suite.get("profiles", []):
@@ -846,6 +866,14 @@ class RunProfileScreen(Screen):
                 )
             except (OSError, ValueError, KeyError, TypeError) as err:
                 skipped.append((profile_name, str(err)))
+        target_clashes = _find_target_clashes(
+            [(name, cfg["target"]) for name, cfg in prepared_configs.items()]
+        )
+        for clash_name in list(prepared_configs):
+            if clash_name in target_clashes:
+                others = ", ".join(target_clashes[clash_name])
+                prepared_configs.pop(clash_name, None)
+                skipped.append((clash_name, f"BLOCKED (target_clash): Target overlaps with {others}"))
         if not prepared_configs:
             details = "; ".join(f"{name}: {reason}" for name, reason in skipped)
             self._set_status(f"No suite profiles can run. {details}")
@@ -879,6 +907,7 @@ class RunProfileScreen(Screen):
         report_path = None
         cancelled = False
         error = None
+        created_backup_ids: list[str] = []
         prepared_configs = prepared_configs or {}
         for profile_name in suite.get("profiles", []):
             if cancel_event.is_set():
@@ -909,8 +938,11 @@ class RunProfileScreen(Screen):
             def _suite_before_write(target_dir=config["target"], pname=profile_name, state=backup_state) -> None:
                 if options["backup"] and not options["dry_run"]:
                     try:
-                        state["id"] = self.backup_manager.create_backup(target_dir, pname)
-                    except OSError as err:
+                        bid = self.backup_manager.create_backup(target_dir, pname)
+                        state["id"] = bid
+                        if bid:
+                            created_backup_ids.append(bid)
+                    except Exception as err:
                         raise _SuiteBackupFailed(str(err)) from err
 
             try:
@@ -951,15 +983,22 @@ class RunProfileScreen(Screen):
                     self.backup_manager.finalize_backup(
                         backup_id, "success" if run_outcome == "success" else "failed"
                     )
-                    if run_outcome == "success":
-                        self.backup_manager.rotate_backups(self.global_config.get("backup.max_backups", 10))
                 except Exception as err:
-                    warnings.append(f"{profile_name} backup finalization/rotation failed: {err}")
+                    warnings.append(f"{profile_name} backup finalization failed: {err}")
             if (options["changelog"] or config.get("target_changelog")) and not options["dry_run"]:
                 try:
                     TargetChangelogWriter(config["target"], profile_name).write(results, config)
                 except Exception as err:
                     warnings.append(f"{profile_name} changelog failed: {err}")
+
+        if created_backup_ids:
+            try:
+                self.backup_manager.rotate_backups(
+                    self.global_config.get("backup.max_backups", 10),
+                    protect_ids=set(created_backup_ids),
+                )
+            except Exception as err:
+                warnings.append(f"Backup rotation failed: {err}")
 
         if runs:
             try:
@@ -1110,7 +1149,10 @@ class RunProfileScreen(Screen):
                 post_warnings.append(f"Backup finalization failed: {err}")
             if sync_outcome == "success":
                 try:
-                    self.backup_manager.rotate_backups(self.global_config.get("backup.max_backups", 10))
+                    self.backup_manager.rotate_backups(
+                        self.global_config.get("backup.max_backups", 10),
+                        protect_ids={backup_id},
+                    )
                 except Exception as err:
                     backup_status = f"{backup_id} (rotation failed)"
                     post_warnings.append(f"Backup rotation failed: {err}")

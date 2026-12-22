@@ -614,6 +614,8 @@ class TestBackupCLIIntegration:
 
     def test_all_skipped_suite_reports_reasons_and_fails(self, monkeypatch, tmp_path):
         source, target = self._make_run_dirs(tmp_path)
+        invalid_target = tmp_path / "invalid-target"
+        invalid_target.mkdir()
         report_dir = tmp_path / "reports"
         monkeypatch.setattr(reporter_module, "REPORTS_DIR", report_dir)
         profiles = {
@@ -623,7 +625,7 @@ class TestBackupCLIIntegration:
             "mapping-error": self._suite_profile(
                 "mapping-error", source, target, mapping_preset="missing-mapping"
             ),
-            "invalid-path": self._suite_profile("invalid-path", source, target),
+            "invalid-path": self._suite_profile("invalid-path", source, invalid_target),
         }
         self._install_suite_run(
             monkeypatch,
@@ -668,17 +670,19 @@ class TestBackupCLIIntegration:
         assert result.exit_code == 1
         assert run_calls == []
         assert "Outcome  : failed" in result.output
-        assert "Backup failed: backup storage unavailable; user chose not to continue" in result.output
+        assert "Backup failed: backup storage unavailable" in result.output
         report = self._saved_suite_report(report_dir)
-        assert "profile: Backup failed: backup storage unavailable; user chose not to continue" in report
+        assert "profile: Backup failed: backup storage unavailable" in report
 
     def test_sync_exception_is_reported_as_failure_not_skip(self, monkeypatch, tmp_path):
         source, target = self._make_run_dirs(tmp_path)
+        broken_target = tmp_path / "broken-target"
+        broken_target.mkdir()
         report_dir = tmp_path / "reports"
         monkeypatch.setattr(reporter_module, "REPORTS_DIR", report_dir)
         profiles = {
             "good": self._suite_profile("good", source, target),
-            "broken": self._suite_profile("broken", source, target),
+            "broken": self._suite_profile("broken", source, broken_target),
         }
         self._install_suite_run(
             monkeypatch,

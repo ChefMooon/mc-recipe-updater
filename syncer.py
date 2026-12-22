@@ -201,6 +201,26 @@ def _strict_walk(folder: Path, *, is_source: bool) -> tuple[list[tuple[Path, str
     return files, dirs
 
 
+def _scan_git_dir_keys(folder: Path) -> set[str]:
+    """Return comparison keys for directories containing a .git entry (at any depth)."""
+    git_dir_keys: set[str] = set()
+    if not folder.exists():
+        return git_dir_keys
+
+    def _on_error(err: OSError) -> None:
+        raise err
+
+    for dirpath, dirnames, filenames in os.walk(folder, onerror=_on_error):
+        has_git = any(_is_git_name(d) for d in dirnames) or any(_is_git_name(f) for f in filenames)
+        dirnames[:] = [d for d in dirnames if not _is_git_name(d)]
+        if has_git:
+            current = Path(dirpath)
+            while current != folder and current != current.parent:
+                git_dir_keys.add(_path_key(current.relative_to(folder).as_posix()))
+                current = current.parent
+    return git_dir_keys
+
+
 def _validate_sync_roots(source: Path, target: Path) -> tuple[Path, Path]:
     """Resolve sync roots and reject inputs that cannot be mirrored safely."""
     source = source.resolve()
@@ -704,6 +724,7 @@ class MCRU:
         self._check_cancel()
         target_dirs = self._scan_all_dirs(self.target, is_source=False)
         self._check_cancel()
+        git_dir_keys = _scan_git_dir_keys(self.target)
 
         source_dir_by_key = {_path_key(d): d for d in source_dirs}
         target_dir_by_key = {_path_key(d): d for d in target_dirs}
@@ -713,6 +734,8 @@ class MCRU:
         dirs_to_remove = []
         for key, rel_dir in sorted(target_dir_by_key.items(), reverse=True):
             if key in source_dir_by_key:
+                continue
+            if key in git_dir_keys:
                 continue
             prefix_key = key + "/"
             files_inside = [f for fkey, f in target_by_key.items() if fkey.startswith(prefix_key)]

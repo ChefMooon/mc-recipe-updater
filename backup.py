@@ -91,7 +91,16 @@ class BackupManager:
     def _generate_backup_id(self, profile_name: str) -> str:
         """Generate a unique backup ID using profile name and timestamp."""
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        return f"backup_{profile_name}_{timestamp}"
+        base_id = f"backup_{profile_name}_{timestamp}"
+        existing_ids = {entry.id for entry in self._load_registry()}
+        if base_id not in existing_ids and not (BACKUPS_DIR / f"{base_id}.zip").exists():
+            return base_id
+        counter = 2
+        while True:
+            candidate = f"{base_id}_{counter}"
+            if candidate not in existing_ids and not (BACKUPS_DIR / f"{candidate}.zip").exists():
+                return candidate
+            counter += 1
 
     def _load_registry(self) -> list[BackupEntry]:
         """Load backup metadata from backups.json."""
@@ -135,10 +144,13 @@ class BackupManager:
         filename = f"{backup_id}.zip"
         backup_path = BACKUPS_DIR / filename
 
+        def _walk_error(err: OSError) -> None:
+            raise err
+
         try:
-            # Create zip file (never include .git files or folders at any depth)
+            # Create zip file (never include .git files or folders at any depth; strict walk)
             with zipfile.ZipFile(backup_path, "w", zipfile.ZIP_DEFLATED) as zf:
-                for dirpath, dirnames, filenames in os.walk(target):
+                for dirpath, dirnames, filenames in os.walk(target, onerror=_walk_error):
                     dirnames[:] = [d for d in dirnames if not _is_git_name(d)]
                     current = Path(dirpath)
                     for fname in filenames:
@@ -168,7 +180,12 @@ class BackupManager:
             logger.info(f"Backup created: {backup_id} ({backup_path})")
             return backup_id
 
-        except OSError as e:
+        except Exception as e:
+            if backup_path.exists():
+                try:
+                    backup_path.unlink()
+                except OSError:
+                    pass
             logger.error(f"Failed to create backup: {e}")
             raise
 
@@ -193,24 +210,31 @@ class BackupManager:
 
         raise ValueError(f"Backup not found: {backup_id}")
 
-    def rotate_backups(self, max_backups: int = 10):
+    def rotate_backups(self, max_backups: int = 10, protect_ids: set[str] | None = None):
         """
         Delete oldest non-pinned backups if count exceeds max_backups.
 
         Args:
             max_backups: Maximum number of non-pinned backups to keep
+            protect_ids: Optional backup IDs that must not be deleted (e.g. created in this run)
         """
         entries = self._load_registry()
+        protected = set(protect_ids or ())
         non_pinned = [e for e in entries if not e.pinned]
 
         if len(non_pinned) > max_backups:
             # Sort by created_at ascending (oldest first)
             non_pinned.sort(key=lambda e: e.created_at)
 
-            # Delete oldest entries until within limit
-            to_delete = non_pinned[: len(non_pinned) - max_backups]
-            for entry in to_delete:
+            excess = len(non_pinned) - max_backups
+            deleted = 0
+            for entry in non_pinned:
+                if deleted >= excess:
+                    break
+                if entry.id in protected:
+                    continue
                 self.delete_backup(entry.id, force=True)  # force=True to bypass pinned check
+                deleted += 1
 
     def list_backups(self, profile: str = None) -> list[BackupEntry]:
         """
