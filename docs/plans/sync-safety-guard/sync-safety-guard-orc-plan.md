@@ -1,25 +1,25 @@
 ---
 name: sync-safety-guard
 type: orc-plan
-status: APPROVED
+status: COMPLETED
 source_brainstorm: none
 planner: session/n/a
-implementer: none
-dispatch: none
+implementer: antigravity gemini-helium/medium
+dispatch: ctx_8b85cac60c11
 created: 2026-12-22
-phases: 0/6
+phases: 6/6
 size: L
 files: 18
 plan_time: n/a
 plan_usage: n/a
-review: none
-reviewer: n/a
-review_rounds: 0
-findings: 0
-fixed: 0
+review: fixed
+reviewer: antigravity/gemini-4-neon
+review_rounds: 2
+findings: 5
+fixed: 5
 dropped: 0
-fix_cats: {}
-fix_roots: {}
+fix_cats: {bug: 2, docs: 3}
+fix_roots: {impl: 5}
 ---
 # Plan: sync-safety-guard
 
@@ -178,4 +178,34 @@ Steps:
 Acceptance: documented flags match `mcru run --help` and `mcru quick --help`; no stale sentences; full suite passes.
 
 ## Run log
+### 1. Implementer started (2026-12-22)
+Phase-by-phase (commit per verified phase). antigravity gemini-helium medium, P1 dispatch ctx_8b85cac60c11, Run run_deb80d6bcaef. Coordinator decisions D1-D3 confirmed by the owner.
+### 2. P1 report and verification (2026-12-22)
+Done, direct, Gemini Helium medium (dispatch ctx_8b85cac60c11). Files: syncer, config, cli, reporter, tui, new tests/conftest.py and tests/test_guard.py, 3 test ripple updates. Coordinator rerun: 294 passed. Committed 366c98d. Open: manual TUI modal check; suite dry run with a blocked member still labels the suite success (carried into P4).
+### 3. P2 report and verification (2026-12-22)
+Done, direct, Gemini Helium (dispatch ctx_d449a0ecb323). Coordinator rerun: 313 passed. Committed e1fd69b. Found in review of the diff: a target folder holding only .git is planned as a directory removal that never happens (sent with P3).
+### 4. P3 report and verification (2026-12-22)
+Done, direct, Gemini Helium (dispatch ctx_675047e8d9c0). Coordinator rerun: 322 passed. Committed 56976bd. Found: suite rotation now runs even with no successful member; a suite dry run with a blocked member is labelled success (both sent with P4).
+### 5. P4 report, fix and verification (2026-12-22)
+Fresh worker (ctx_25d9a9d1d694), fix round ctx_989347e0af2d (not-found traceback and corrupt config exit codes). Coordinator rerun: 393 passed. Committed 692f86f.
+### 6. P5 report, fix and verification (2026-12-22)
+Dispatch ctx_63af3ba00829; fix ctx_07783a0003e4 folded json_output.py into reporter.py (a new top-level module broke existing editable installs). json_output.py, uncommitted and created in this run, was removed. Coordinator rerun: 400 passed; installed mcru prints JSON. Committed 9936b19.
+### 7. P6 report and verification (2026-12-22)
+Dispatch ctx_8451a9ddb189. Docs and README images. Committed 1b804a2. Tests not rerun by the worker (docs only); last full run 400 passed.
+### 8. Review round 1 (2026-12-22)
+Reviewer antigravity gemini-4-neon medium (ctx_a0c84df5d36f): fixes-needed. 400 passed.
+- F1 blocker bug root=impl syncer.py:183 a junction inside the target is walked and outside files are deleted -> never enter junctions or symlinked dirs in target walks or backups.
+- F2 minor docs root=impl cli.py:1243 --source/--target help still says they apply to every suite profile -> state the refusal.
+- F3 minor docs root=impl docs/commands.md no profile set section; backup delete lacks --yes in docs/commands.md and docs/backups.md.
+All three sent to the implementer (task says fix every real finding).
+### 9. Fix round 1 (2026-12-22)
+Dispatch ctx_b90282416a76: F1-F3 fixed. Coordinator rerun: 402 passed. Committed 209a6b6.
+### 10. Re-review round 2 (2026-12-22)
+antigravity gemini-4-neon (ctx_7d77687fdc02): fixes-needed. 402 passed.
+- R2-F1 major bug root=impl syncer.py:748 empty source folders under a target junction are created outside the target -> validate every dirs_to_add entry.
+- R2-F2 minor docs root=impl docs/commands.md quick-reference table lacks profile set.
+Both sent to the implementer.
+### 11. Fix round 2 and final summary (2026-12-22)
+Dispatch ctx_03d9f5830de5: R2-F1 and R2-F2 fixed, verified by the coordinator only (no third review). 403 passed. Committed 584cced. ~/.mcru unchanged (105 files, hashes match). Open: manual TUI modal check; Python 3.10/3.11 and the packaged executables not tested. Implementer left open (ctx_03d9f5830de5).
+cost: stage=implement,review,fixes harness=antigravity model=gemini-helium/medium, gemini-4-neon/medium time=n/a usage=n/a
 <!-- run-log-end -->
