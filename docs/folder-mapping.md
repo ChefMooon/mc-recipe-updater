@@ -105,4 +105,5 @@ Examples:
 - A mapped category with 0 source files whose target root holds removable files triggers `empty_category`.
 - On Windows, paths, directories, protected files, `CHANGELOG.md`, and protect globs are compared without case; updates keep the target's existing casing, and case-only source collisions raise an error.
 - `.git` (file or folder, any depth, case-insensitive on Windows) is never scanned, copied, removed, backed up, or restored.
+- Symlinks and NTFS directory junctions inside the target are never descended into during target scans or backups, so their contents are left untouched and never listed, removed, or backed up. Ancestor directories containing a junction or symlink are never removed in `dirs_removed`. Writing through a target junction that resolves outside the target is blocked as `unsafe_target_root`. Source walks still follow junctions.
 - Text comparisons (files with no NUL byte) normalize CRLF to LF before parsers; copied bytes are unchanged and lone `\r` is left alone.

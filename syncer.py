@@ -16,6 +16,7 @@ import hashlib
 import fnmatch
 import os
 import shutil
+import stat
 import tempfile
 from threading import Event
 from typing import Callable
@@ -162,10 +163,42 @@ def _validate_relative_target_path(raw_value: str, target_root: Path, label: str
     return "/".join(raw_parts)
 
 
+def _is_dir_link_or_junction(path: Path) -> bool:
+    """Return True if path is a symlink or (on Windows) an NTFS directory junction.
+
+    Uses ``os.path.isjunction`` when available (Python 3.12+) and falls back to
+    ``os.lstat(path).st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT`` on
+    older Windows Python versions (3.10–3.11).
+    """
+    try:
+        if os.path.islink(path):
+            return True
+    except OSError:
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is not None:
+        try:
+            if isjunction(path):
+                return True
+        except OSError:
+            return True
+    elif os.name == "nt":
+        try:
+            st = os.lstat(path)
+            if getattr(st, "st_reparse_tag", 0) == stat.IO_REPARSE_TAG_MOUNT_POINT:
+                return True
+        except OSError:
+            return True
+    return False
+
+
 def _strict_walk(folder: Path, *, is_source: bool) -> tuple[list[tuple[Path, str]], list[str]]:
     """Walk folder strictly without ignoring unreadable directories.
 
     Skips .git files and folders at any depth (case-insensitive on Windows).
+    For target walks (``is_source=False``), never descends into symlinks or
+    NTFS directory junctions so files outside the target cannot be listed or
+    removed. Source walks still follow junctions.
     Raises SyncBlocked('unreadable_source', ...) for source scan errors and
     re-raises OSError for target scan errors.
     """
@@ -181,8 +214,14 @@ def _strict_walk(folder: Path, *, is_source: bool) -> tuple[list[tuple[Path, str
 
     try:
         for dirpath, dirnames, filenames in os.walk(folder, onerror=_on_error):
-            dirnames[:] = [d for d in dirnames if not _is_git_name(d)]
             current = Path(dirpath)
+            if is_source:
+                dirnames[:] = [d for d in dirnames if not _is_git_name(d)]
+            else:
+                dirnames[:] = [
+                    d for d in dirnames
+                    if not _is_git_name(d) and not _is_dir_link_or_junction(current / d)
+                ]
             if current != folder:
                 dirs.append(current.relative_to(folder).as_posix())
             for filename in filenames:
@@ -202,7 +241,8 @@ def _strict_walk(folder: Path, *, is_source: bool) -> tuple[list[tuple[Path, str
 
 
 def _scan_git_dir_keys(folder: Path) -> set[str]:
-    """Return comparison keys for directories containing a .git entry (at any depth)."""
+    """Return comparison keys for directories containing a .git entry or a
+    symlink/junction (at any depth), plus their ancestors up to ``folder``."""
     git_dir_keys: set[str] = set()
     if not folder.exists():
         return git_dir_keys
@@ -211,10 +251,16 @@ def _scan_git_dir_keys(folder: Path) -> set[str]:
         raise err
 
     for dirpath, dirnames, filenames in os.walk(folder, onerror=_on_error):
-        has_git = any(_is_git_name(d) for d in dirnames) or any(_is_git_name(f) for f in filenames)
-        dirnames[:] = [d for d in dirnames if not _is_git_name(d)]
-        if has_git:
-            current = Path(dirpath)
+        current = Path(dirpath)
+        has_protected = (
+            any(_is_git_name(d) or _is_dir_link_or_junction(current / d) for d in dirnames)
+            or any(_is_git_name(f) for f in filenames)
+        )
+        dirnames[:] = [
+            d for d in dirnames
+            if not _is_git_name(d) and not _is_dir_link_or_junction(current / d)
+        ]
+        if has_protected:
             while current != folder and current != current.parent:
                 git_dir_keys.add(_path_key(current.relative_to(folder).as_posix()))
                 current = current.parent

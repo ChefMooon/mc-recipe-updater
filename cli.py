@@ -1240,8 +1240,8 @@ def profile_sort(sort_by, order, dry_run):
 @click.option("--no-report", is_flag=True, help="Skip saving the report file.")
 @click.option("--backup", "backup_override", flag_value=True, default=None, help="Force backup on this run even if globally disabled.")
 @click.option("--no-backup", "backup_override", flag_value=False, help="Skip backup on this run even if globally enabled.")
-@click.option("--source", default=None, help="Override the source folder for this run (applies to every profile in a suite).")
-@click.option("--target", default=None, help="Override the target folder for this run (applies to every profile in a suite).")
+@click.option("--source", default=None, help="Override the source folder for this run (refused on a suite with more than one profile: suite_override, exit 4).")
+@click.option("--target", default=None, help="Override the target folder for this run (refused on a suite with more than one profile: suite_override, exit 4).")
 @click.option("--mapping", default=None, help="Mapping preset name. Overrides profile/suite mapping if set.")
 @click.option("--target-changelog", is_flag=True, default=False,
               help="Prepend a Markdown entry to CHANGELOG.md in the target folder on every live run (overrides profile setting).")

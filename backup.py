@@ -28,6 +28,7 @@ import os
 import zipfile
 import shutil
 import logging
+from syncer import _is_dir_link_or_junction
 from pathlib import Path
 from datetime import datetime
 from dataclasses import dataclass, asdict
@@ -148,11 +149,14 @@ class BackupManager:
             raise err
 
         try:
-            # Create zip file (never include .git files or folders at any depth; strict walk)
+            # Create zip file (never include .git, symlinks, or junctions; strict walk)
             with zipfile.ZipFile(backup_path, "w", zipfile.ZIP_DEFLATED) as zf:
                 for dirpath, dirnames, filenames in os.walk(target, onerror=_walk_error):
-                    dirnames[:] = [d for d in dirnames if not _is_git_name(d)]
                     current = Path(dirpath)
+                    dirnames[:] = [
+                        d for d in dirnames
+                        if not _is_git_name(d) and not _is_dir_link_or_junction(current / d)
+                    ]
                     for fname in filenames:
                         if _is_git_name(fname):
                             continue

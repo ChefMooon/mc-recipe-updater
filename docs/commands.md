@@ -251,6 +251,35 @@ mcru profile snapshot myproject
 
 ---
 
+### `mcru profile set` — Update individual profile fields
+
+```bash
+mcru profile set <name> [options]
+```
+
+Updates only the specified fields of an existing profile while leaving all other fields unchanged.
+
+| Flag | Description |
+|------|-------------|
+| `-d, --description <text>` | Update profile description |
+| `--mapping <preset>` | Update mapping preset name |
+| `--target-changelog [on\|off]` | Enable or disable target changelog |
+| `-p, --parser <name>` | Set parser list (repeatable; replaces existing parsers) |
+| `--source <path>` | Update source folder path |
+| `--target <path>` | Update target folder path |
+| `--add-tags <tags>` | Comma-separated tags to add (repeatable) |
+| `--remove-tags <tags>` | Comma-separated tags to remove (repeatable) |
+| `--protect <path>` | Target-relative path to protect from removal and overwrite (repeatable; rejects absolute paths and `..`) |
+| `--unprotect <path>` | Target-relative path to remove from `protected_files` (repeatable) |
+
+```bash
+mcru profile set myproject --description "Updated description"
+mcru profile set myproject --protect pack.mcmeta --protect config/local.json
+mcru profile set myproject --unprotect config/local.json
+```
+
+---
+
 ### `mcru profile sort` — Sort profiles
 
 ```bash
@@ -562,7 +591,7 @@ See [backups.md](backups.md) for a full guide including storage paths, rotation 
 | `mcru backup list [--profile <name>]` | List all backups (most recent first) |
 | `mcru backup view <id>` | Show files inside a backup without extracting |
 | `mcru backup restore <id> [--target <path>] [--yes]` | Restore a backup to target path |
-| `mcru backup delete <id> [--force]` | Delete a backup (--force required if pinned) |
+| `mcru backup delete <id> [--force] [--yes]` | Delete a backup (`--yes` required; `--force` required if pinned) |
 | `mcru backup pin <id> [--note "text"]` | Pin a backup to prevent auto-deletion |
 | `mcru backup unpin <id>` | Unpin a backup to allow auto-deletion |
 | `mcru backup note <id> <text>` | Set or update note on a backup |

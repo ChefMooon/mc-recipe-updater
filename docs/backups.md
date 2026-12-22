@@ -201,10 +201,10 @@ To delete a pinned backup, either `unpin` it first or use `--force`:
 ```bash
 # Option 1: Unpin then delete
 mcru backup unpin <id>
-mcru backup delete <id>
+mcru backup delete <id> --yes
 
 # Option 2: Force delete
-mcru backup delete <id> --force
+mcru backup delete <id> --force --yes
 ```
 
 ## CLI Reference

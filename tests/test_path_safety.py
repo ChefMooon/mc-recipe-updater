@@ -1,6 +1,7 @@
 """Tests for P2 path safety: target root validation, strict walks, case handling, .git exclusion, and CRLF."""
 
 import os
+import sys
 import zipfile
 from pathlib import Path
 
@@ -421,6 +422,111 @@ def test_git_excluded_from_sync_quick_backup_and_restore(tmp_path, monkeypatch):
     assert (restore_dir / "file.txt").exists()
     assert not (restore_dir / ".git").exists()
     assert not (restore_dir / "nested").exists()
+
+
+def _make_junction(link_path: Path, target_path: Path) -> None:
+    import subprocess
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link_path), str(target_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"mklink /J failed: {proc.stdout} {proc.stderr}"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="NTFS directory junctions are Windows-only")
+def test_target_junction_untouched_in_default_mapped_and_backup(tmp_path, monkeypatch):
+    """F1: target junctions and their contents are never listed, deleted, or backed up."""
+    outside = tmp_path / "outside"
+    _write_files(outside, {"secret.txt": "keep-me", "nested/deep.txt": "keep-deep"})
+
+    src = tmp_path / "src"
+    tgt = tmp_path / "tgt"
+    _write_files(src, {"keep.txt": "ok"})
+    _write_files(tgt, {"keep.txt": "old"})
+
+    junction = tgt / "wrapper" / "ext"
+    _make_junction(junction, outside)
+    try:
+        # Default dry run lists nothing under junction and protects wrapper/ext
+        dry_res = MCRU({"source": str(src), "target": str(tgt), "parsers": []}, dry_run=True).run()
+        assert dry_res["removed"] == []
+        assert dry_res["dirs_removed"] == []
+        assert all("ext" not in p for p in dry_res["removed"] + dry_res["updated"] + dry_res["unchanged"])
+
+        # Default live run does not delete or modify outside files
+        live_res = MCRU({"source": str(src), "target": str(tgt), "parsers": []}, dry_run=False).run()
+        assert live_res["removed"] == []
+        assert live_res["dirs_removed"] == []
+        assert (outside / "secret.txt").read_text(encoding="utf-8") == "keep-me"
+        assert (outside / "nested/deep.txt").read_text(encoding="utf-8") == "keep-deep"
+        assert (tgt / "wrapper").exists()
+
+        # Mapped run also ignores the junction
+        mapping = {
+            "source_roots": {"docs": ["docs"]},
+            "target_roots": {"docs": "mapped"},
+            "category_map": {"docs": "docs"},
+        }
+        src_m = tmp_path / "src_m"
+        tgt_m = tmp_path / "tgt_m"
+        _write_files(src_m, {"docs/a.txt": "new"})
+        _write_files(tgt_m, {"mapped/a.txt": "old"})
+        junction_m = tgt_m / "mapped" / "sub" / "ext"
+        _make_junction(junction_m, outside)
+        try:
+            m_dry = MCRU({"source": str(src_m), "target": str(tgt_m), "parsers": [], "mapping": mapping}, dry_run=True).run()
+            assert m_dry["removed"] == []
+            assert m_dry["dirs_removed"] == []
+            m_live = MCRU({"source": str(src_m), "target": str(tgt_m), "parsers": [], "mapping": mapping}, dry_run=False).run()
+            assert m_live["removed"] == []
+            assert m_live["dirs_removed"] == []
+            assert (outside / "secret.txt").read_text(encoding="utf-8") == "keep-me"
+            assert (tgt_m / "mapped" / "sub").exists()
+        finally:
+            if junction_m.exists():
+                os.rmdir(junction_m)
+
+        # Backup zip does not contain files under the junction
+        cfg_dir = tmp_path / ".mcru_junc"
+        monkeypatch.setattr(backup_module, "BACKUPS_DIR", cfg_dir / "backups")
+        monkeypatch.setattr(backup_module, "BACKUPS_REGISTRY", cfg_dir / "backups.json")
+        bm = BackupManager()
+        bid = bm.create_backup(str(tgt), "junc_prof")
+        contents = [name for name, _ in bm.view_backup_contents(bid)]
+        assert contents == ["keep.txt"]
+
+        # Same-named source folder writing through the target junction is still blocked
+        src_clash = tmp_path / "src_clash"
+        _write_files(src_clash, {"wrapper/ext/secret.txt": "overwrite"})
+        with pytest.raises(SyncBlocked) as exc_info:
+            MCRU({"source": str(src_clash), "target": str(tgt), "parsers": []}, dry_run=True).run()
+        assert exc_info.value.code == "unsafe_target_root"
+        assert (outside / "secret.txt").read_text(encoding="utf-8") == "keep-me"
+    finally:
+        if junction.exists():
+            os.rmdir(junction)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="NTFS directory junctions are Windows-only")
+def test_is_dir_link_or_junction_fallback_without_os_path_isjunction(tmp_path, monkeypatch):
+    """F1: Python 3.10/3.11 fallback detects NTFS junctions via st_reparse_tag."""
+    outside = tmp_path / "outside_fb"
+    outside.mkdir()
+    plain = tmp_path / "plain_fb"
+    plain.mkdir()
+    junction = tmp_path / "junction_fb"
+    _make_junction(junction, outside)
+    try:
+        monkeypatch.setattr(os.path, "isjunction", None, raising=False)
+        assert syncer_module._is_dir_link_or_junction(junction) is True
+        assert syncer_module._is_dir_link_or_junction(plain) is False
+    finally:
+        if junction.exists():
+            os.rmdir(junction)
+
 
 
 # ──────────────────────────────────────────────
