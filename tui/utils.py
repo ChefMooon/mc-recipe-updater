@@ -24,6 +24,9 @@ class ThreadedSyncer:
         dry_run: bool = False,
         on_progress: Optional[Callable[[int, int, str], None]] = None,
         on_complete: Optional[Callable[[dict, Optional[Exception]], None]] = None,
+        approve_removals: Optional[int] = None,
+        approve_adds: Optional[int] = None,
+        before_write: Optional[Callable[[], None]] = None,
     ):
         """
         Initialize ThreadedSyncer.
@@ -33,11 +36,17 @@ class ThreadedSyncer:
             dry_run: If True, preview only without writing
             on_progress: Optional callback(current_file, total_files, operation_name)
             on_complete: Optional callback(results, error) - error is None on success
+            approve_removals: Optional maximum approved removals count
+            approve_adds: Optional maximum approved adds count
+            before_write: Optional callable invoked on an unblocked live run before first write
         """
         self.config = config
         self.dry_run = dry_run
         self.on_progress = on_progress or (lambda c, t, o: None)
         self.on_complete = on_complete or (lambda r, e: None)
+        self.approve_removals = approve_removals
+        self.approve_adds = approve_adds
+        self.before_write = before_write
         self.thread: Optional[threading.Thread] = None
         self.results: Optional[dict] = None
         self.error: Optional[Exception] = None
@@ -57,7 +66,11 @@ class ThreadedSyncer:
                 progress_callback=self.on_progress,
                 cancel_event=self.cancel_event,
             )
-            self.results = mcru.run()
+            self.results = mcru.run(
+                approve_removals=self.approve_removals,
+                approve_adds=self.approve_adds,
+                before_write=self.before_write,
+            )
         except Exception as e:
             self.error = e
             self.results = getattr(e, "results", None)

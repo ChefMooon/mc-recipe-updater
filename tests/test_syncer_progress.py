@@ -354,7 +354,7 @@ def test_default_directory_remove_failure_restores_prior_file_and_directory_remo
 
     monkeypatch.setattr(Path, "rmdir", fail_second_directory)
 
-    results = MCRU({"source": str(source), "target": str(target), "parsers": []}).run()
+    results = MCRU({"source": str(source), "target": str(target), "parsers": []}).run(approve_removals=1)
 
     assert (target / "z-removed" / "obsolete.txt").read_text() == "restore me"
     assert failed_directory.is_dir()

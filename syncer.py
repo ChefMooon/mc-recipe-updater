@@ -31,18 +31,49 @@ class SyncCancelled(Exception):
         self.results = _copy_results(results or _empty_results())
 
 
+class SyncBlocked(Exception):
+    """Raised when a live sync run is blocked by the safety guard."""
+
+    def __init__(self, code: str, message: str, results: dict | None = None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.results = _copy_results(results or _empty_results())
+
+
 _CAPTURE_FILE_STATE = object()
+
+_LIST_RESULT_KEYS = (
+    "added", "updated", "removed", "unchanged",
+    "dirs_added", "dirs_removed", "errors", "protected",
+)
 
 
 def _empty_results() -> dict:
     return {
         "added": [], "updated": [], "removed": [], "unchanged": [],
         "dirs_added": [], "dirs_removed": [], "errors": [],
+        "protected": [], "categories": [], "blocked": None,
     }
 
 
 def _copy_results(results: dict) -> dict:
-    return {key: list(results.get(key, [])) for key in _empty_results()}
+    copied = {key: list(results.get(key, [])) for key in _LIST_RESULT_KEYS}
+    copied["categories"] = [dict(cat) for cat in results.get("categories", [])]
+    blocked = results.get("blocked")
+    copied["blocked"] = dict(blocked) if isinstance(blocked, dict) else None
+    for key in ("rollback_complete", "recovery_path", "rollback_errors"):
+        if key in results:
+            val = results[key]
+            copied[key] = list(val) if isinstance(val, list) else val
+    return copied
+
+
+def _normalize_rel_posix(path_str: str) -> str:
+    """Normalize a relative path to clean forward-slash form."""
+    cleaned = str(path_str).replace("\\", "/").strip()
+    parts = [p for p in cleaned.split("/") if p and p != "."]
+    return "/".join(parts)
 
 
 def _validate_sync_roots(source: Path, target: Path) -> tuple[Path, Path]:
@@ -257,19 +288,163 @@ class MCRU:
                 f"Unknown parser(s): {unknown}. Available parsers: {available}."
             )
         self.mapping = config.get("mapping")
+        self.protected_files = {
+            _normalize_rel_posix(p)
+            for p in config.get("protected_files", [])
+            if _normalize_rel_posix(p)
+        }
         self.dry_run = dry_run
         self.progress_callback = progress_callback or (lambda current, total, operation: None)
         self.cancel_event = cancel_event
         self._partial_results = _empty_results()
 
-    def run(self) -> dict:
-        """Run the full compare + sync pipeline. Returns a results dict."""
+    def run(
+        self,
+        approve_removals: int | None = None,
+        approve_adds: int | None = None,
+        before_write: Callable[[], None] | None = None,
+    ) -> dict:
+        """Run the plan -> guard -> write pipeline. Returns a results dict.
+
+        Args:
+            approve_removals: Maximum planned removals approved for this run.
+            approve_adds: Maximum planned adds approved for this run.
+            before_write: Optional callable invoked only on an unblocked live run
+                immediately before the first write (e.g., to create a backup).
+        """
         self._partial_results = _empty_results()
         self._check_cancel()
-        if self.mapping:
-            return self._run_with_mapping()
 
-        return self._run_default()
+        if self.mapping:
+            plan = self._build_mapping_plan()
+        else:
+            plan = self._build_default_plan()
+
+        blocked = self._check_plan(plan, approve_removals=approve_removals, approve_adds=approve_adds)
+        if blocked is not None:
+            results = self._plan_to_results(plan, blocked=blocked)
+            if not self.dry_run:
+                raise SyncBlocked(blocked["code"], blocked["message"], results)
+            self._progress(1, 1, "Complete")
+            return results
+
+        if self.dry_run:
+            self._progress(1, 1, "Complete")
+            return self._plan_to_results(plan, blocked=None)
+
+        if before_write is not None:
+            before_write()
+
+        return self._apply_plan(plan)
+
+    def _is_protected_path(self, rel_path: str, target_protect_globs: list[str] = ()) -> bool:
+        if rel_path in self.TARGET_PROTECTED_FILES:
+            return True
+        if rel_path in self.protected_files:
+            return True
+        if target_protect_globs and self._matches_globs(Path(rel_path), target_protect_globs):
+            return True
+        return False
+
+    def _plan_to_results(self, plan: dict, blocked: dict | None = None) -> dict:
+        return {
+            "added": list(plan["to_add"]),
+            "updated": list(plan["to_update"]),
+            "removed": list(plan["to_remove"]),
+            "unchanged": list(plan["unchanged"]),
+            "dirs_added": list(plan["dirs_to_add"]),
+            "dirs_removed": list(plan["dirs_to_remove"]),
+            "errors": list(self._partial_results["errors"]),
+            "protected": list(plan["protected"]),
+            "categories": [dict(cat) for cat in plan["categories"]],
+            "blocked": dict(blocked) if blocked is not None else None,
+            "rollback_complete": None,
+            "recovery_path": None,
+            "rollback_errors": [],
+        }
+
+    def _check_plan(
+        self,
+        plan: dict,
+        approve_removals: int | None = None,
+        approve_adds: int | None = None,
+    ) -> dict | None:
+        source_count = plan["source_count"]
+        target_count = plan["target_count"]
+        removable_target_count = plan["removable_target_count"]
+        planned_removals = len(plan["to_remove"])
+        planned_adds = len(plan["to_add"])
+        empty_categories = plan["empty_categories"]
+
+        removal_reasons: list[tuple[str, str]] = []
+        if source_count == 0 and removable_target_count > 0:
+            removal_reasons.append((
+                "empty_source",
+                f"Source has 0 files and target has {removable_target_count} removable file(s).",
+            ))
+        if empty_categories:
+            cat_desc = ", ".join(f"{name} ({count} removable)" for name, count in empty_categories)
+            removal_reasons.append((
+                "empty_category",
+                f"Empty source category with removable target files: {cat_desc}.",
+            ))
+        if planned_removals >= 10 and planned_removals * 2 > removable_target_count:
+            removal_reasons.append((
+                "mass_removal",
+                f"Planned removals ({planned_removals}) exceed 50% of removable target files ({removable_target_count}).",
+            ))
+
+        add_reasons: list[tuple[str, str]] = []
+        if planned_adds >= 100 and target_count > 0 and planned_adds > target_count:
+            add_reasons.append((
+                "mass_add",
+                f"Planned adds ({planned_adds}) exceed target file count ({target_count}).",
+            ))
+
+        removals_exceeded = approve_removals is not None and planned_removals > approve_removals
+        adds_exceeded = approve_adds is not None and planned_adds > approve_adds
+        removals_cleared = approve_removals is not None and approve_removals >= planned_removals
+        adds_cleared = approve_adds is not None and approve_adds >= planned_adds
+
+        active_removal_reasons = [] if removals_cleared else removal_reasons
+        active_add_reasons = [] if adds_cleared else add_reasons
+
+        if not removals_exceeded and not adds_exceeded and not active_removal_reasons and not active_add_reasons:
+            return None
+
+        messages: list[str] = []
+        hints: list[str] = []
+        code: str | None = None
+
+        if removals_exceeded:
+            code = "approval_exceeded"
+            messages.append(
+                f"Planned removals ({planned_removals}) exceed approved limit ({approve_removals})."
+            )
+            hints.append(f"--allow-removals {planned_removals}")
+        if adds_exceeded:
+            code = code or "approval_exceeded"
+            messages.append(
+                f"Planned adds ({planned_adds}) exceed approved limit ({approve_adds})."
+            )
+            hints.append(f"--allow-adds {planned_adds}")
+
+        for rcode, rmsg in active_removal_reasons:
+            code = code or rcode
+            messages.append(rmsg)
+        if active_removal_reasons and not removals_exceeded:
+            hints.append(f"--allow-removals {planned_removals}")
+
+        for acode, amsg in active_add_reasons:
+            code = code or acode
+            messages.append(amsg)
+        if active_add_reasons and not adds_exceeded:
+            hints.append(f"--allow-adds {planned_adds}")
+
+        message = " ".join(messages)
+        if hints:
+            message += f" To approve, re-run with {' '.join(hints)}."
+        return {"code": code, "message": message}
 
     def _progress(self, current: int, total: int, operation: str) -> None:
         self.progress_callback(current, total, operation)
@@ -330,8 +505,8 @@ class MCRU:
             "rollback_errors": rollback_errors,
         }
 
-    def _run_default(self) -> dict:
-        """Run legacy sync behavior with direct source/target path mirroring."""
+    def _build_default_plan(self) -> dict:
+        """Scan source and target and build the sync plan for default mirroring."""
         self._progress(0, 0, "Scanning source")
         source_files = self._scan(self.source)
         self._check_cancel()
@@ -339,14 +514,14 @@ class MCRU:
         target_files = self._scan(self.target)
         self._check_cancel()
 
-        to_add = []       # in source, missing from target
-        to_update = []    # in both, but content differs
-        to_remove = []    # in target, not in source
-        unchanged = self._partial_results["unchanged"]
+        to_add = []
+        to_update = []
+        to_remove = []
+        unchanged = []
+        protected = []
 
-        # Compare source → target
         total_source = len(source_files)
-        for index, (rel_path, src_info) in enumerate(source_files.items(), 1):
+        for index, rel_path in enumerate(source_files, 1):
             self._check_cancel()
             self._progress(index, total_source, "Comparing files")
             if rel_path not in target_files:
@@ -355,133 +530,63 @@ class MCRU:
                 src_hash = self._hash_file(self.source / rel_path)
                 tgt_hash = self._hash_file(self.target / rel_path)
                 if src_hash != tgt_hash:
-                    to_update.append(rel_path)
+                    if self._is_protected_path(rel_path):
+                        protected.append(rel_path)
+                    else:
+                        to_update.append(rel_path)
                 else:
                     unchanged.append(rel_path)
 
-        # Find files only in target (should be removed)
+        removable_target_count = 0
         total_target = len(target_files)
         for index, rel_path in enumerate(target_files, 1):
             self._check_cancel()
             self._progress(index, total_target, "Finding removals")
-            if rel_path not in source_files and rel_path not in self.TARGET_PROTECTED_FILES:
-                to_remove.append(rel_path)
+            is_protected = self._is_protected_path(rel_path)
+            if not is_protected:
+                removable_target_count += 1
+            if rel_path not in source_files:
+                if is_protected:
+                    protected.append(rel_path)
+                else:
+                    to_remove.append(rel_path)
 
-        transaction = None if self.dry_run else _SyncTransaction(self.target)
-        applied_add = self._partial_results["added"]
-        applied_update = self._partial_results["updated"]
-        applied_remove = self._partial_results["removed"]
-        dirs_added = self._partial_results["dirs_added"]
-        dirs_removed = self._partial_results["dirs_removed"]
-        failed = False
+        source_dirs = self._scan_all_dirs(self.source)
+        self._check_cancel()
+        target_dirs = self._scan_all_dirs(self.target)
+        self._check_cancel()
 
-        try:
-            for index, rel_path in enumerate(to_add, 1):
-                if not self._apply_step(
-                    transaction, rel_path, index, len(to_add), "Adding files",
-                    lambda rel=rel_path: transaction.copy_file(
-                        self.source / rel, self.target / rel, False,
-                    ),
-                ):
-                    failed = True
-                    break
-                applied_add.append(rel_path)
+        dirs_to_add = sorted(d for d in source_dirs if d not in target_dirs)
+        to_remove_set = set(to_remove)
+        dirs_to_remove = []
+        for rel_dir in sorted(target_dirs, reverse=True):
+            if rel_dir in source_dirs:
+                continue
+            prefix = rel_dir + "/"
+            files_inside = [f for f in target_files if f.startswith(prefix)]
+            if not files_inside or all(path in to_remove_set for path in files_inside):
+                dirs_to_remove.append(rel_dir)
 
-            if not failed:
-                for index, rel_path in enumerate(to_update, 1):
-                    if not self._apply_step(
-                        transaction, rel_path, index, len(to_update), "Updating files",
-                        lambda rel=rel_path: transaction.copy_file(
-                            self.source / rel, self.target / rel, True,
-                        ),
-                    ):
-                        failed = True
-                        break
-                    applied_update.append(rel_path)
-
-            if not failed:
-                for index, rel_path in enumerate(to_remove, 1):
-                    if not self._apply_step(
-                        transaction, rel_path, index, len(to_remove), "Removing files",
-                        lambda rel=rel_path: transaction.remove_file(self.target / rel),
-                    ):
-                        failed = True
-                        break
-                    applied_remove.append(rel_path)
-
-            if not failed:
-                source_dirs = self._scan_all_dirs(self.source)
-                self._check_cancel()
-
-                for index, rel_dir in enumerate(sorted(source_dirs), 1):
-                    target_dir_path = self.target / rel_dir
-                    if not target_dir_path.exists():
-                        if not self._apply_step(
-                            transaction, rel_dir + "/", index, len(source_dirs), "Adding directories",
-                            lambda path=target_dir_path: transaction.ensure_directory(path),
-                        ):
-                            failed = True
-                            break
-                        dirs_added.append(rel_dir)
-                    else:
-                        self._check_cancel()
-                        self._progress(index, len(source_dirs), "Adding directories")
-
-            if not failed:
-                to_remove_set = set(to_remove)
-                target_dirs = sorted(self._scan_target_dirs(transaction), reverse=True)
-
-                for index, rel_dir in enumerate(target_dirs, 1):
-                    self._check_cancel()
-                    self._progress(index, len(target_dirs), "Removing directories")
-                    if rel_dir in source_dirs:
-                        continue
-                    target_dir_path = self.target / rel_dir
-                    if not target_dir_path.exists():
-                        continue
-                    if self.dry_run:
-                        files_inside = [
-                            item.relative_to(self.target).as_posix()
-                            for item in target_dir_path.rglob("*") if item.is_file()
-                        ]
-                        if not files_inside or all(path in to_remove_set for path in files_inside):
-                            dirs_removed.append(rel_dir)
-                    elif not any(target_dir_path.iterdir()):
-                        if not self._apply_mutation(
-                            rel_dir + "/",
-                            lambda path=target_dir_path: transaction.remove_directory(path),
-                        ):
-                            failed = True
-                            break
-                        dirs_removed.append(rel_dir)
-
-            if not failed:
-                self._check_cancel()
-            self._progress(1, 1, "Complete")
-        except SyncCancelled:
-            if transaction is not None:
-                try:
-                    transaction.cleanup()
-                except OSError:
-                    pass
-            raise
-
-        results = {
-            "added": applied_add,
-            "updated": applied_update,
-            "removed": applied_remove,
+        return {
+            "source_to_target": {rel: rel for rel in source_files},
+            "to_add": to_add,
+            "to_update": to_update,
+            "to_remove": to_remove,
             "unchanged": unchanged,
-            "dirs_added": dirs_added,
-            "dirs_removed": dirs_removed,
-            "errors": self._partial_results["errors"],
+            "protected": protected,
+            "dirs_to_add": dirs_to_add,
+            "dirs_to_remove": dirs_to_remove,
+            "source_count": len(source_files),
+            "target_count": len(target_files),
+            "removable_target_count": removable_target_count,
+            "categories": [],
+            "empty_categories": [],
         }
-        results.update(self._finish_transaction(transaction, failed, results))
-        return results
 
-    def _run_with_mapping(self) -> dict:
-        """Run sync behavior based on source->target mapping categories."""
+    def _build_mapping_plan(self) -> dict:
+        """Scan source and target and build the sync plan for category mapping."""
         self._progress(0, 0, "Building mapping")
-        source_to_target = self._build_source_target_map()
+        source_to_target, category_source_counts = self._build_source_target_map_with_counts()
         target_protect_globs = self.mapping.get("target_protect_globs", [])
         self._check_cancel()
         self._progress(0, 0, "Scanning target")
@@ -491,7 +596,8 @@ class MCRU:
         to_add = []
         to_update = []
         to_remove = []
-        unchanged = self._partial_results["unchanged"]
+        unchanged = []
+        protected = []
 
         total_mapped = len(source_to_target)
         for index, (target_rel, source_rel) in enumerate(source_to_target.items(), 1):
@@ -503,25 +609,89 @@ class MCRU:
                 src_hash = self._hash_file(self.source / source_rel)
                 tgt_hash = self._hash_file(self.target / target_rel)
                 if src_hash != tgt_hash:
-                    to_update.append(target_rel)
+                    if self._is_protected_path(target_rel, target_protect_globs):
+                        protected.append(target_rel)
+                    else:
+                        to_update.append(target_rel)
                 else:
                     unchanged.append(target_rel)
 
+        removable_target_files = set()
         total_target = len(target_files)
         for index, rel_path in enumerate(target_files, 1):
             self._check_cancel()
             self._progress(index, total_target, "Finding removals")
-            if (
-                rel_path not in source_to_target
-                and rel_path not in self.TARGET_PROTECTED_FILES
-                and not self._matches_globs(Path(rel_path), target_protect_globs)
-            ):
-                to_remove.append(rel_path)
+            is_protected = self._is_protected_path(rel_path, target_protect_globs)
+            if not is_protected:
+                removable_target_files.add(rel_path)
+            if rel_path not in source_to_target:
+                if is_protected:
+                    protected.append(rel_path)
+                else:
+                    to_remove.append(rel_path)
 
-        transaction = None if self.dry_run else _SyncTransaction(self.target)
+        category_map = self.mapping.get("category_map", {})
+        target_roots = self.mapping.get("target_roots", {})
+        categories = []
+        empty_categories = []
+        for source_category, target_category in category_map.items():
+            target_root = _normalize_rel_posix(target_roots.get(target_category, ""))
+            if target_root:
+                prefix = target_root + "/"
+                cat_target_count = sum(
+                    1 for f in target_files if f == target_root or f.startswith(prefix)
+                )
+                cat_removable_count = sum(
+                    1 for f in removable_target_files if f == target_root or f.startswith(prefix)
+                )
+            else:
+                cat_target_count = len(target_files)
+                cat_removable_count = len(removable_target_files)
+
+            src_count = category_source_counts.get(source_category, 0)
+            categories.append({
+                "name": source_category,
+                "source_files": src_count,
+                "target_files": cat_target_count,
+            })
+            if src_count == 0 and cat_removable_count > 0:
+                empty_categories.append((source_category, cat_removable_count))
+
+        return {
+            "source_to_target": source_to_target,
+            "to_add": to_add,
+            "to_update": to_update,
+            "to_remove": to_remove,
+            "unchanged": unchanged,
+            "protected": protected,
+            "dirs_to_add": [],
+            "dirs_to_remove": [],
+            "source_count": len(source_to_target),
+            "target_count": len(target_files),
+            "removable_target_count": len(removable_target_files),
+            "categories": categories,
+            "empty_categories": empty_categories,
+        }
+
+    def _apply_plan(self, plan: dict) -> dict:
+        """Apply a checked sync plan without rescanning source or target."""
+        source_to_target = plan["source_to_target"]
+        to_add = plan["to_add"]
+        to_update = plan["to_update"]
+        to_remove = plan["to_remove"]
+        dirs_to_add = plan["dirs_to_add"]
+        dirs_to_remove = plan["dirs_to_remove"]
+
+        self._partial_results["unchanged"] = list(plan["unchanged"])
+        self._partial_results["protected"] = list(plan["protected"])
+        self._partial_results["categories"] = [dict(cat) for cat in plan["categories"]]
+
+        transaction = _SyncTransaction(self.target)
         applied_add = self._partial_results["added"]
         applied_update = self._partial_results["updated"]
         applied_remove = self._partial_results["removed"]
+        dirs_added = self._partial_results["dirs_added"]
+        dirs_removed = self._partial_results["dirs_removed"]
         failed = False
 
         try:
@@ -560,25 +730,58 @@ class MCRU:
                         break
                     applied_remove.append(target_rel)
 
+            if not failed and dirs_to_add:
+                for index, rel_dir in enumerate(dirs_to_add, 1):
+                    target_dir_path = self.target / rel_dir
+                    if not target_dir_path.exists():
+                        if not self._apply_step(
+                            transaction, rel_dir + "/", index, len(dirs_to_add), "Adding directories",
+                            lambda path=target_dir_path: transaction.ensure_directory(path),
+                        ):
+                            failed = True
+                            break
+                        dirs_added.append(rel_dir)
+                    else:
+                        self._check_cancel()
+                        self._progress(index, len(dirs_to_add), "Adding directories")
+
+            if not failed and dirs_to_remove:
+                for index, rel_dir in enumerate(dirs_to_remove, 1):
+                    self._check_cancel()
+                    self._progress(index, len(dirs_to_remove), "Removing directories")
+                    target_dir_path = self.target / rel_dir
+                    if not target_dir_path.exists():
+                        continue
+                    if not any(target_dir_path.iterdir()):
+                        if not self._apply_mutation(
+                            rel_dir + "/",
+                            lambda path=target_dir_path: transaction.remove_directory(path),
+                        ):
+                            failed = True
+                            break
+                        dirs_removed.append(rel_dir)
+
             if not failed:
                 self._check_cancel()
             self._progress(1, 1, "Complete")
         except SyncCancelled:
-            if transaction is not None:
-                try:
-                    transaction.cleanup()
-                except OSError:
-                    pass
+            try:
+                transaction.cleanup()
+            except OSError:
+                pass
             raise
 
         results = {
             "added": applied_add,
             "updated": applied_update,
             "removed": applied_remove,
-            "unchanged": unchanged,
-            "dirs_added": self._partial_results["dirs_added"],
-            "dirs_removed": self._partial_results["dirs_removed"],
+            "unchanged": self._partial_results["unchanged"],
+            "dirs_added": dirs_added,
+            "dirs_removed": dirs_removed,
             "errors": self._partial_results["errors"],
+            "protected": self._partial_results["protected"],
+            "categories": self._partial_results["categories"],
+            "blocked": None,
         }
         results.update(self._finish_transaction(transaction, failed, results))
         return results
@@ -622,6 +825,10 @@ class MCRU:
         return result
 
     def _build_source_target_map(self) -> dict[str, str]:
+        source_to_target, _ = self._build_source_target_map_with_counts()
+        return source_to_target
+
+    def _build_source_target_map_with_counts(self) -> tuple[dict[str, str], dict[str, int]]:
         source_roots = self.mapping.get("source_roots", {})
         target_roots = self.mapping.get("target_roots", {})
         category_map = self.mapping.get("category_map", {})
@@ -629,9 +836,11 @@ class MCRU:
         target_protect_globs = self.mapping.get("target_protect_globs", [])
 
         source_to_target = {}
+        category_source_counts: dict[str, int] = {}
 
         for source_category, target_category in category_map.items():
             self._check_cancel()
+            category_source_counts.setdefault(source_category, 0)
             source_dirs = self._resolve_source_dirs(source_category, source_roots)
             target_root = target_roots.get(target_category)
             if target_root is None:
@@ -664,8 +873,9 @@ class MCRU:
                         )
 
                     source_to_target[target_rel] = source_rel
+                    category_source_counts[source_category] += 1
 
-        return source_to_target
+        return source_to_target, category_source_counts
 
     def _resolve_source_dirs(self, category: str, source_roots: dict) -> list[Path]:
         rules = self.mapping.get("rules", {})

@@ -16,7 +16,16 @@ from datetime import datetime
 from pathlib import Path
 
 REPORTS_DIR = Path.home() / ".mcru" / "reports"
-REPORT_OUTCOMES = {"success", "partial", "failed", "cancelled"}
+REPORT_OUTCOMES = {"success", "partial", "failed", "cancelled", "blocked"}
+
+
+def _blocked_description(results: dict) -> str | None:
+    blocked = results.get("blocked")
+    if isinstance(blocked, dict):
+        code = blocked.get("code", "blocked")
+        message = blocked.get("message", "")
+        return f"{code}: {message}" if message else code
+    return None
 
 
 def _validate_report_outcome(outcome: str) -> str:
@@ -253,6 +262,9 @@ class Reporter:
         click.echo(f"  Sync Report  [{mode}]  {self.timestamp.strftime('%Y-%m-%d %H:%M:%S')}")
         click.echo(f"{'─'*60}")
         click.echo(f"  Outcome: {self.outcome}")
+        blocked_description = _blocked_description(r)
+        if blocked_description:
+            click.echo(click.style(f"  BLOCKED: {blocked_description}", fg="bright_red", bold=True))
         rollback_description = _rollback_description(r)
         if rollback_description:
             click.echo(f"  Rollback: {rollback_description}")
@@ -281,6 +293,11 @@ class Reporter:
             click.echo(click.style(f"\n  📁 Dirs removed ({len(r['dirs_removed'])})", fg="red", bold=True))
             for d in r["dirs_removed"]:
                 click.echo(f"     {d}/")
+
+        if r.get("protected"):
+            click.echo(click.style(f"\n  Protected ({len(r['protected'])})", fg="cyan", bold=True))
+            for f in r["protected"]:
+                click.echo(f"     {f}")
 
         if r["errors"]:
             click.echo(click.style(f"\n  ⚠️  Errors ({len(r['errors'])})", fg="bright_red", bold=True))
@@ -327,6 +344,7 @@ class Reporter:
             f"Date     : {self.timestamp.isoformat(timespec='seconds')}",
             f"Mode     : {'DRY RUN' if self.dry_run else 'LIVE'}",
             f"Outcome  : {self.outcome}",
+            *([f"Blocked  : {_blocked_description(r)}"] if _blocked_description(r) else []),
             *([f"Rollback : {_rollback_description(r)}"] if _rollback_description(r) else []),
             f"Source   : {self.config['source']}",
             f"Target   : {self.config['target']}",
@@ -353,6 +371,12 @@ class Reporter:
             *fmt([d + "/" for d in r.get("dirs_removed", [])], "-"),
             "",
         ]
+        if r.get("protected"):
+            lines += [
+                f"Protected ({len(r['protected'])}):",
+                *fmt(r["protected"], "#"),
+                "",
+            ]
         lines += [f"Errors ({len(r['errors'])}):"]
         if r["errors"]:
             lines += [*[f"  ! {f}: {e}" for f, e in r["errors"]], ""]
@@ -409,12 +433,13 @@ class SuiteReporter:
 
     def _totals(self) -> dict:
         totals = {"added": 0, "updated": 0, "removed": 0, "unchanged": 0,
-                  "dirs_added": 0, "dirs_removed": 0, "errors": 0}
+                  "protected": 0, "dirs_added": 0, "dirs_removed": 0, "errors": 0}
         for _, _, results in self.runs:
             totals["added"]       += len(results["added"])
             totals["updated"]     += len(results["updated"])
             totals["removed"]     += len(results["removed"])
             totals["unchanged"]   += len(results["unchanged"])
+            totals["protected"]   += len(results.get("protected", []))
             totals["dirs_added"]  += len(results.get("dirs_added", []))
             totals["dirs_removed"] += len(results.get("dirs_removed", []))
             totals["errors"]      += len(results["errors"])
@@ -428,6 +453,9 @@ class SuiteReporter:
         click.echo(f"  Source  : {config['source']}")
         click.echo(f"  Target  : {config['target']}")
         click.echo(f"{'─'*60}")
+        blocked_description = _blocked_description(r)
+        if blocked_description:
+            click.echo(click.style(f"  BLOCKED: {blocked_description}", fg="bright_red", bold=True))
         rollback_description = _rollback_description(r)
         if rollback_description:
             click.echo(f"  Rollback: {rollback_description}")
@@ -456,6 +484,11 @@ class SuiteReporter:
             click.echo(click.style(f"\n  📁 Dirs removed ({len(r['dirs_removed'])})", fg="red", bold=True))
             for d in r["dirs_removed"]:
                 click.echo(f"     {d}/")
+
+        if r.get("protected"):
+            click.echo(click.style(f"\n  Protected ({len(r['protected'])})", fg="cyan", bold=True))
+            for f in r["protected"]:
+                click.echo(f"     {f}")
 
         if r["errors"]:
             click.echo(click.style(f"\n  ⚠️  Errors ({len(r['errors'])})", fg="bright_red", bold=True))
@@ -560,6 +593,7 @@ class SuiteReporter:
                 f"Target   : {config['target']}",
                 f"Parsers  : {', '.join(config.get('parsers', [])) or 'none'}",
                 f"Mapping  : {config.get('mapping_preset') or 'none'}",
+                *([f"Blocked  : {_blocked_description(r)}"] if _blocked_description(r) else []),
                 *([f"Rollback : {_rollback_description(r)}"] if _rollback_description(r) else []),
                 "─" * 60,
                 "",
@@ -582,6 +616,12 @@ class SuiteReporter:
                 *fmt([d + "/" for d in r.get("dirs_removed", [])], "-"),
                 "",
             ]
+            if r.get("protected"):
+                lines += [
+                    f"Protected ({len(r['protected'])}):",
+                    *fmt(r["protected"], "#"),
+                    "",
+                ]
             if r["errors"]:
                 lines += [f"Errors ({len(r['errors'])}):", *[f"  ! {f}: {e}" for f, e in r["errors"]], ""]
             rollback_errors = _unreported_rollback_errors(r)
@@ -617,6 +657,7 @@ class SuiteReporter:
             f"Updated  : {t['updated']}",
             f"Removed  : {t['removed']} (files)",
             f"Unchanged: {t['unchanged']}",
+            f"Protected: {t['protected']}",
             f"Dirs added   : {t['dirs_added']}",
             f"Dirs removed : {t['dirs_removed']}",
             f"Errors   : {t['errors']}",

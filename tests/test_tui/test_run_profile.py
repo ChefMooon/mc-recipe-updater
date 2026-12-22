@@ -26,6 +26,9 @@ class _DummyConfigManager:
     def get_mapping_preset(self, _name):
         return None
 
+    def get_protected_files_for_target(self, _target, extra_paths=None):
+        return list(extra_paths or [])
+
 
 class _ProfileConfigManager(_DummyConfigManager):
     def __init__(self, source, target):
@@ -701,7 +704,9 @@ def test_suite_worker_uses_captured_event_and_keeps_cancelled_profile_results(mo
         def __init__(self, _config, **kwargs):
             assert kwargs["cancel_event"] is captured_event
 
-        def run(self):
+        def run(self, approve_removals=None, approve_adds=None, before_write=None):
+            if before_write is not None:
+                before_write()
             raise run_profile.SyncCancelled("cancelled", partial)
 
     class _SuiteReporter:
@@ -890,7 +895,9 @@ def test_suite_worker_reports_incomplete_rollback_and_keeps_backup_failed(monkey
         def __init__(self, *_args, **_kwargs):
             pass
 
-        def run(self):
+        def run(self, approve_removals=None, approve_adds=None, before_write=None):
+            if before_write is not None:
+                before_write()
             return _failed_results(False, "transaction-recovery")
 
     class _SuiteReporter:

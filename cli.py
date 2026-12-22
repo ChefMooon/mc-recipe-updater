@@ -41,7 +41,7 @@ from config import (
     GlobalConfig,
     read_bundled_mapping_presets,
 )
-from syncer import MCRU
+from syncer import MCRU, SyncBlocked
 from backup import BackupManager, BACKUPS_DIR
 from reporter import Reporter, SuiteReporter, TargetChangelogWriter, ProfileListFormatter, REPORTS_DIR
 from registry import list_parsers
@@ -58,7 +58,13 @@ SNAPSHOT_EXCLUDED_NAMES = {
 _RESULT_MUTATION_KEYS = ("added", "updated", "removed", "dirs_added", "dirs_removed")
 
 
+class _BackupAborted(Exception):
+    """Internal signal when the user declines to continue after a backup error."""
+
+
 def _result_outcome(results: dict) -> str:
+    if results.get("blocked"):
+        return "blocked"
     rollback_complete = results.get("rollback_complete")
     if rollback_complete is False:
         return "partial"
@@ -681,6 +687,9 @@ def profile_show(name):
     if tags:
         tags_str = ", ".join(tags)
         click.echo(f"  Tags    : {tags_str}")
+    protected_files = p.get("protected_files") or []
+    if protected_files:
+        click.echo(f"  Protected: {', '.join(protected_files)}")
     click.echo(f"  Target changelog: {'enabled' if p.get('target_changelog') else 'disabled'}")
     if p.get("created_at"):
         click.echo(f"  Created : {p['created_at']}")
@@ -728,7 +737,9 @@ def profile_update(name, source, target, parser, description, mapping, target_ch
 @click.option("--target", default=None, help="Update target folder path.")
 @click.option("--add-tags", default=None, multiple=True, help="Comma-separated tags to add to the profile.")
 @click.option("--remove-tags", default=None, multiple=True, help="Comma-separated tags to remove from the profile.")
-def profile_set(name, description, mapping, target_changelog, parser, source, target, add_tags, remove_tags):
+@click.option("--protect", multiple=True, help="Target-relative path to protect from removal and overwrite (repeatable).")
+@click.option("--unprotect", multiple=True, help="Target-relative path to remove from protected files (repeatable).")
+def profile_set(name, description, mapping, target_changelog, parser, source, target, add_tags, remove_tags, protect, unprotect):
     """Update individual fields of an existing profile without re-specifying the entire configuration.
 
     Args:
@@ -741,6 +752,8 @@ def profile_set(name, description, mapping, target_changelog, parser, source, ta
         target: Optional new target folder path.
         add_tags: Comma-separated tags to add (repeatable option).
         remove_tags: Comma-separated tags to remove (repeatable option).
+        protect: Target-relative path to protect (repeatable option).
+        unprotect: Target-relative path to unprotect (repeatable option).
 
     Tags are case-insensitive; duplication is prevented automatically.
     Only specified fields are updated; unchanged fields are preserved.
@@ -803,9 +816,31 @@ def profile_set(name, description, mapping, target_changelog, parser, source, ta
                 removed_tags.append(tag)
         if removed_tags:
             changes.append(f"tags removed → {', '.join(removed_tags)}")
+
+    if protect:
+        added_protect = []
+        for path in protect:
+            try:
+                cm.update_profile_field(name, "add-protect", path)
+            except ValueError as err:
+                raise click.BadParameter(str(err), param_hint="--protect")
+            added_protect.append(path)
+        if added_protect:
+            changes.append(f"protected → {', '.join(added_protect)}")
+
+    if unprotect:
+        removed_protect = []
+        for path in unprotect:
+            try:
+                cm.update_profile_field(name, "remove-protect", path)
+            except ValueError as err:
+                raise click.BadParameter(str(err), param_hint="--unprotect")
+            removed_protect.append(path)
+        if removed_protect:
+            changes.append(f"unprotected → {', '.join(removed_protect)}")
     
     if not changes:
-        click.echo(f"❌  No changes specified. Use --description, --mapping, --parser, --target-changelog, --source, --target, --add-tags, or --remove-tags.")
+        click.echo(f"❌  No changes specified. Use --description, --mapping, --parser, --target-changelog, --source, --target, --add-tags, --remove-tags, --protect, or --unprotect.")
         return
     
     click.echo(f"✏️  Profile '{name}' updated:")
@@ -1017,7 +1052,11 @@ def profile_sort(sort_by, order, dry_run):
 @click.option("--mapping", default=None, help="Mapping preset name. Overrides profile/suite mapping if set.")
 @click.option("--target-changelog", is_flag=True, default=False,
               help="Prepend a Markdown entry to CHANGELOG.md in the target folder on every live run (overrides profile setting).")
-def run(profile, dry_run, no_report, backup_override, source, target, mapping, target_changelog):
+@click.option("--allow-removals", type=click.IntRange(min=0), default=None,
+              help="Approve up to N planned file removals when blocked by the safety guard.")
+@click.option("--allow-adds", type=click.IntRange(min=0), default=None,
+              help="Approve up to N planned file additions when blocked by the safety guard.")
+def run(profile, dry_run, no_report, backup_override, source, target, mapping, target_changelog, allow_removals, allow_adds):
     """Run a sync job using a saved profile or suite.\n
     If the name matches a suite, all profiles in the suite are run in order
     and a single combined report is produced.\n
@@ -1043,6 +1082,9 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
             click.echo(f"❌  '{profile}' not found. "
                        "Run 'mcru profile list' to see profiles or 'mcru suite list' for suites.")
             return
+
+        if allow_removals is not None or allow_adds is not None:
+            raise click.UsageError("--allow-removals and --allow-adds cannot be used with a suite.")
 
         mode_label = "DRY RUN" if dry_run else "LIVE"
         click.echo(f"\n🗂️  Running suite  : {profile}")
@@ -1089,6 +1131,11 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
             if pcfg.get("mapping_preset"):
                 click.echo(f"     Mapping: {pcfg['mapping_preset']}")
 
+            pcfg["protected_files"] = cm.get_protected_files_for_target(
+                pcfg["target"],
+                extra_paths=pcfg.get("protected_files", []),
+            )
+
             try:
                 mcru = MCRU(pcfg, dry_run=dry_run)
             except (OSError, ValueError) as err:
@@ -1096,27 +1143,39 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
                 skipped_members.append((pname, f"Invalid sync paths: {err}"))
                 continue
 
-            # Create backup if enabled
-            backup_id = None
-            if backup_enabled:
+            # Create backup in before_write only when the run is live and not blocked
+            backup_state = {"id": None, "aborted": False, "reason": None}
+
+            def _suite_before_write(target_dir=pcfg["target"], profile_name=pname, state=backup_state):
+                if not backup_enabled:
+                    return
                 try:
-                    backup_id = bm.create_backup(pcfg["target"], pname)
+                    state["id"] = bm.create_backup(target_dir, profile_name)
                 except OSError as err:
-                    click.echo(f"  ⚠️  {pname}: Backup failed: {err}")
+                    click.echo(f"  ⚠️  {profile_name}: Backup failed: {err}")
                     if not click.confirm("  Continue without backup?", default=True):
                         click.echo(f"  ❌  Aborted.")
-                        skipped_members.append((pname, f"Backup failed: {err}; user chose not to continue"))
-                        continue
+                        state["aborted"] = True
+                        state["reason"] = f"Backup failed: {err}; user chose not to continue"
+                        raise _BackupAborted(state["reason"])
 
             try:
-                results = mcru.run()
+                results = mcru.run(before_write=_suite_before_write if backup_enabled else None)
+            except _BackupAborted:
+                skipped_members.append((pname, backup_state["reason"]))
+                continue
+            except SyncBlocked as err:
+                click.echo(f"  ⚠️  {pname}: BLOCKED ({err.code}): {err.message} — skipping.")
+                skipped_members.append((pname, f"BLOCKED ({err.code}): {err.message}"))
+                continue
             except (OSError, ValueError) as err:
                 click.echo(f"  ❌  {pname}: {err} — failed.")
                 failed_members.append((pname, str(err)))
-                if backup_id:
-                    bm.finalize_backup(backup_id, "failed")
+                if backup_state["id"]:
+                    bm.finalize_backup(backup_state["id"], "failed")
                 continue
 
+            backup_id = backup_state["id"]
             run_outcome = _result_outcome(results)
             if backup_id:
                 bm.finalize_backup(backup_id, "success" if run_outcome == "success" else "failed")
@@ -1188,31 +1247,53 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
         click.echo(f"❌  Target folder does not exist: {config['target']}")
         raise click.exceptions.Exit(1)
 
+    config["protected_files"] = cm.get_protected_files_for_target(
+        config["target"],
+        extra_paths=config.get("protected_files", []),
+    )
+
     try:
         mcru = MCRU(config, dry_run=dry_run)
     except (OSError, ValueError) as err:
         click.echo(f"❌  Invalid sync paths: {err}")
         raise click.exceptions.Exit(1)
 
-    # Create backup if enabled
-    backup_id = None
-    if backup_enabled:
+    # Create backup in before_write only when the run is live and not blocked
+    backup_state = {"id": None}
+
+    def _single_before_write():
+        if not backup_enabled:
+            return
         try:
-            backup_id = bm.create_backup(config["target"], profile)
+            backup_state["id"] = bm.create_backup(config["target"], profile)
         except OSError as err:
             click.echo(f"❌  Backup failed: {err}")
             if not click.confirm("Continue without backup?", default=True):
                 click.echo("Aborted.")
-                return
+                raise _BackupAborted(str(err))
 
     try:
-        results = mcru.run()
+        results = mcru.run(
+            approve_removals=allow_removals,
+            approve_adds=allow_adds,
+            before_write=_single_before_write if backup_enabled else None,
+        )
+    except _BackupAborted:
+        return
+    except SyncBlocked as err:
+        reporter = Reporter(profile, config, err.results, dry_run=False, outcome="blocked")
+        reporter.print_summary()
+        if not no_report:
+            report_path = reporter.save_report()
+            click.echo(f"\n📄  Report saved to: {report_path}")
+        raise click.exceptions.Exit(4)
     except (OSError, ValueError) as err:
         click.echo(f"❌  Sync failed: {err}")
-        if backup_id:
-            bm.finalize_backup(backup_id, "failed")
+        if backup_state["id"]:
+            bm.finalize_backup(backup_state["id"], "failed")
         raise click.exceptions.Exit(1)
 
+    backup_id = backup_state["id"]
     outcome = _result_outcome(results)
     if backup_id:
         bm.finalize_backup(backup_id, "success" if outcome == "success" else "failed")
@@ -1231,7 +1312,7 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
         if writer.write(results, config):
             changelog_path = Path(config["target"]) / TargetChangelogWriter.CHANGELOG_FILENAME
             click.echo(f"\n📋  Changelog updated: {changelog_path}")
-    if outcome != "success":
+    if outcome != "success" and not (dry_run and outcome == "blocked"):
         raise click.exceptions.Exit(1)
 
 
@@ -1388,13 +1469,17 @@ def suite_reorder(suite_name, profile_name, position):
 @click.option("--parser", "-p", multiple=True,
               type=click.Choice(list_parsers()))
 @click.option("--mapping", default=None, help="Optional mapping preset name.")
-def quick(source, target, dry_run, parser, mapping):
+@click.option("--allow-removals", type=click.IntRange(min=0), default=None,
+              help="Approve up to N planned file removals when blocked by the safety guard.")
+@click.option("--allow-adds", type=click.IntRange(min=0), default=None,
+              help="Approve up to N planned file additions when blocked by the safety guard.")
+def quick(source, target, dry_run, parser, mapping, allow_removals, allow_adds):
     """Quick one-off compare without saving a profile.\n
     Example: mcru quick ./src ./dist --dry-run
     """
+    cm = ConfigManager()
     config = {"source": source, "target": target, "parsers": list(parser)}
     if mapping:
-        cm = ConfigManager()
         try:
             config["mapping"] = cm.get_mapping_preset(mapping)
             config["mapping_preset"] = mapping
@@ -1402,20 +1487,26 @@ def quick(source, target, dry_run, parser, mapping):
             click.echo(f"❌  {err}")
             return
 
+    config["protected_files"] = cm.get_protected_files_for_target(target)
+
     try:
         mcru = MCRU(config, dry_run=dry_run)
     except (OSError, ValueError) as err:
         click.echo(f"❌  Invalid sync paths: {err}")
         raise click.exceptions.Exit(1)
     try:
-        results = mcru.run()
+        results = mcru.run(approve_removals=allow_removals, approve_adds=allow_adds)
+    except SyncBlocked as err:
+        reporter = Reporter("quick-run", config, err.results, dry_run=False, outcome="blocked")
+        reporter.print_summary()
+        raise click.exceptions.Exit(4)
     except (OSError, ValueError) as err:
         click.echo(f"❌  Sync failed: {err}")
         raise click.exceptions.Exit(1)
     outcome = _result_outcome(results)
     reporter = Reporter("quick-run", config, results, dry_run=dry_run, outcome=outcome)
     reporter.print_summary()
-    if outcome != "success":
+    if outcome != "success" and not (dry_run and outcome == "blocked"):
         raise click.exceptions.Exit(1)
 
 

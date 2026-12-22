@@ -302,6 +302,9 @@ class TestBackupCLIIntegration:
             def get_mapping_preset(self, _name):
                 raise AssertionError("mapping lookup was not expected")
 
+            def get_protected_files_for_target(self, _target, extra_paths=None):
+                return list(extra_paths or [])
+
         class _GlobalConfig:
             def get(self, key, default=None):
                 return {"backup.enabled": True, "backup.max_backups": 0}.get(key, default)
@@ -331,6 +334,9 @@ class TestBackupCLIIntegration:
             def get_mapping_preset(self, _name):
                 raise AssertionError("mapping lookup was not expected")
 
+            def get_protected_files_for_target(self, _target, extra_paths=None):
+                return list(extra_paths or [])
+
         class _GlobalConfig:
             def get(self, key, default=None):
                 return {"backup.enabled": True, "backup.max_backups": 0}.get(key, default)
@@ -339,7 +345,9 @@ class TestBackupCLIIntegration:
             def __init__(self, *_args, **_kwargs):
                 pass
 
-            def run(self):
+            def run(self, approve_removals=None, approve_adds=None, before_write=None):
+                if before_write is not None:
+                    before_write()
                 return {
                     "added": [],
                     "updated": [],
@@ -422,6 +430,9 @@ class TestBackupCLIIntegration:
                     raise FileNotFoundError(f"mapping '{name}' is missing")
                 return {}
 
+            def get_protected_files_for_target(self, _target, extra_paths=None):
+                return list(extra_paths or [])
+
         class _GlobalConfig:
             def get(self, key, default=None):
                 return {"backup.enabled": False, "backup.max_backups": 0}.get(key, default)
@@ -432,7 +443,9 @@ class TestBackupCLIIntegration:
                 if self.profile_name in invalid_sync_paths:
                     raise ValueError("injected invalid sync paths")
 
-            def run(self):
+            def run(self, approve_removals=None, approve_adds=None, before_write=None):
+                if before_write is not None:
+                    before_write()
                 run_calls.append(self.profile_name)
                 if self.profile_name in failed_runs:
                     raise OSError("injected sync failure")

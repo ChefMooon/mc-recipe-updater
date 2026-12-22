@@ -31,7 +31,7 @@ import os
 import re
 import copy
 from importlib import resources
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from datetime import datetime, timedelta
 
 
@@ -46,6 +46,107 @@ REPORTS_DIR = CONFIG_DIR / "reports"
 def read_bundled_mapping_presets() -> str:
     resource = resources.files("mcru_resources").joinpath("mapping-presets.json")
     return resource.read_text(encoding="utf-8")
+
+
+def _path_key(path_str: str) -> str:
+    """Comparison key for paths (case-insensitive on Windows)."""
+    return path_str.lower() if os.name == "nt" else path_str
+
+
+def normalize_protected_path(path_str: str) -> str:
+    """Validate and normalize a protected path relative to a target root.
+
+    Returns forward-slash relative path string. Rejects empty paths,
+    absolute/drive-prefixed paths, and parent traversals ('..').
+    """
+    raw = str(path_str).strip()
+    if not raw:
+        raise ValueError("Protected path cannot be empty.")
+
+    win_path = PureWindowsPath(raw)
+    if win_path.drive or win_path.root or win_path.is_absolute():
+        raise ValueError(f"Protected path must be relative to the target: '{path_str}'")
+
+    posix_raw = raw.replace("\\", "/")
+    if PurePosixPath(posix_raw).is_absolute() or posix_raw.startswith("/"):
+        raise ValueError(f"Protected path must be relative to the target: '{path_str}'")
+
+    parts = [part for part in posix_raw.split("/") if part and part != "."]
+    if any(part == ".." for part in parts):
+        raise ValueError(f"Protected path must not contain '..': '{path_str}'")
+    if not parts:
+        raise ValueError(f"Protected path cannot refer to the target root itself: '{path_str}'")
+
+    return "/".join(parts)
+
+
+def _is_same_or_relative(child: Path, parent: Path) -> str | None:
+    """Return POSIX relative path if child is inside parent, else None."""
+    try:
+        rel = child.relative_to(parent)
+        return rel.as_posix()
+    except ValueError:
+        if os.name != "nt":
+            return None
+        # Case-insensitive fallback on Windows when drive/case differs.
+        child_parts = child.parts
+        parent_parts = parent.parts
+        if len(child_parts) < len(parent_parts):
+            return None
+        if tuple(p.lower() for p in child_parts[:len(parent_parts)]) != tuple(p.lower() for p in parent_parts):
+            return None
+        rel_parts = child_parts[len(parent_parts):]
+        return "/".join(rel_parts) if rel_parts else "."
+
+
+def _targets_overlap(a: Path, b: Path) -> bool:
+    """Return True if resolved paths a and b are equal, or one contains the other."""
+    return _is_same_or_relative(a, b) is not None or _is_same_or_relative(b, a) is not None
+
+
+def collect_protected_files(
+    target: str | Path,
+    profiles: list[dict],
+    extra_paths: list[str] | None = None,
+) -> list[str]:
+    """Return the union of protected paths applicable to a final target path.
+
+    Includes entries from every saved profile whose resolved target equals,
+    contains, or is inside the final target (rebased to final target), plus
+    any extra_paths (e.g. the running profile's own list when --target overrides).
+    """
+    final_target = Path(target).resolve()
+    seen: dict[str, str] = {}
+
+    for profile in profiles:
+        entries = profile.get("protected_files") or []
+        if not entries:
+            continue
+        profile_target_raw = profile.get("target")
+        if not profile_target_raw:
+            continue
+        p_target = Path(profile_target_raw).resolve()
+        if not _targets_overlap(p_target, final_target):
+            continue
+        for entry in entries:
+            try:
+                norm = normalize_protected_path(entry)
+            except ValueError:
+                continue
+            abs_entry = (p_target / norm).resolve()
+            rel = _is_same_or_relative(abs_entry, final_target)
+            if rel is None or rel == ".":
+                continue
+            seen.setdefault(_path_key(rel), rel)
+
+    for entry in extra_paths or []:
+        try:
+            norm = normalize_protected_path(entry)
+        except ValueError:
+            continue
+        seen.setdefault(_path_key(norm), norm)
+
+    return sorted(seen.values())
 
 
 class ConfigManager:
@@ -97,6 +198,9 @@ class ConfigManager:
             # Omit tags if empty array
             if "tags" in profile_copy and not profile_copy["tags"]:
                 profile_copy.pop("tags", None)
+            # Omit protected_files if empty array
+            if "protected_files" in profile_copy and not profile_copy["protected_files"]:
+                profile_copy.pop("protected_files", None)
             profiles_to_save.append(profile_copy)
         CONFIG_FILE.write_text(json.dumps({"profiles": profiles_to_save}, indent=2), encoding="utf-8")
 
@@ -137,6 +241,10 @@ class ConfigManager:
         The profile is initialized with an empty tags list (optional field, omitted when saving if empty).
         Call update_profile_field with 'add-tag' to add tags after profile creation.
         """
+        # Preserve protected_files when overwriting an existing profile by name
+        existing = self.get_profile(name)
+        preserved_protected = list(existing.get("protected_files", [])) if existing else []
+
         # Remove existing profile with the same name (upsert)
         self.profiles = [p for p in self.profiles if p["name"] != name]
         profile = {
@@ -147,6 +255,7 @@ class ConfigManager:
             "description": description,
             "created_at": datetime.now().isoformat(timespec="seconds"),
             "tags": [],  # Initialize as empty list (will be omitted when saving if empty)
+            "protected_files": preserved_protected,
         }
         if mapping_preset:
             profile["mapping_preset"] = mapping_preset
@@ -202,8 +311,22 @@ class ConfigManager:
                 # Ensure tags field exists (backward compatibility with old profiles)
                 if "tags" not in profile_copy:
                     profile_copy["tags"] = []
+                else:
+                    profile_copy["tags"] = list(profile_copy["tags"])
+                if "protected_files" not in profile_copy:
+                    profile_copy["protected_files"] = []
+                else:
+                    profile_copy["protected_files"] = list(profile_copy["protected_files"])
                 return profile_copy
         return None
+
+    def get_protected_files_for_target(
+        self,
+        target: str | Path,
+        extra_paths: list[str] | None = None,
+    ) -> list[str]:
+        """Return the union of protected paths applicable to a final target path."""
+        return collect_protected_files(target, self.profiles, extra_paths=extra_paths)
 
     def list_profiles(self) -> list:
         return list(self.profiles)
@@ -313,9 +436,11 @@ class ConfigManager:
         """Return the live profile dict (not a copy) for in-place mutation."""
         for p in self.profiles:
             if p["name"] == name:
-                # Ensure tags field exists (backward compatibility)
+                # Ensure tags and protected_files fields exist (backward compatibility)
                 if "tags" not in p:
                     p["tags"] = []
+                if "protected_files" not in p:
+                    p["protected_files"] = []
                 return p
         raise ValueError(f"Profile '{name}' not found.")
 
@@ -369,8 +494,20 @@ class ConfigManager:
             normalized_tag = self._normalize_tag(value)
             if normalized_tag in profile["tags"]:
                 profile["tags"].remove(normalized_tag)
+        elif field == "add-protect":
+            norm = normalize_protected_path(value)
+            existing_keys = {_path_key(entry) for entry in profile["protected_files"]}
+            if _path_key(norm) not in existing_keys:
+                profile["protected_files"].append(norm)
+        elif field == "remove-protect":
+            norm = normalize_protected_path(value)
+            target_key = _path_key(norm)
+            profile["protected_files"] = [
+                entry for entry in profile["protected_files"]
+                if _path_key(entry) != target_key
+            ]
         else:
-            raise ValueError(f"Cannot update field '{field}'. Supported fields: description, mapping_preset, target_changelog, source, target, parsers, add-tag, remove-tag")
+            raise ValueError(f"Cannot update field '{field}'. Supported fields: description, mapping_preset, target_changelog, source, target, parsers, add-tag, remove-tag, add-protect, remove-protect")
         
         self._save()
 

@@ -4,15 +4,129 @@ import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from textual.screen import Screen
+from textual.screen import Screen, ModalScreen
 from textual.containers import Container, Horizontal, Vertical
 from textual.widgets import Button, Static, ListView, ListItem, Label, Input, Checkbox
 from textual.binding import Binding
 from config import ConfigManager, GlobalConfig
 from backup import BackupManager
 from reporter import Reporter, SuiteReporter, TargetChangelogWriter
-from syncer import MCRU, SyncCancelled, _validate_sync_roots
+from syncer import MCRU, SyncBlocked, SyncCancelled, _validate_sync_roots
 from tui.utils import ThreadedSyncer
+
+
+class _SuiteBackupFailed(Exception):
+    """Internal signal when backup creation fails inside a suite worker."""
+
+
+class RunBlockedModal(ModalScreen[int | None]):
+    """Modal prompting the user to approve a blocked sync run count."""
+
+    BINDINGS = [
+        Binding("escape", "cancel", "Cancel", show=False),
+        Binding("ctrl+c", "force_quit", "Quit", show=False, priority=True),
+    ]
+
+    DEFAULT_CSS = """
+    RunBlockedModal {
+        align: center middle;
+    }
+
+    RunBlockedModal #blocked-container {
+        width: 72;
+        height: auto;
+        border: solid $error;
+        border-title-color: $error;
+        border-title-style: bold;
+        background: $surface;
+        padding: 1 2;
+    }
+
+    RunBlockedModal #blocked-message {
+        width: 1fr;
+        height: auto;
+        margin: 0 0 1 0;
+    }
+
+    RunBlockedModal #approval-count {
+        width: 1fr;
+        height: 3;
+        margin: 0 0 1 0;
+    }
+
+    RunBlockedModal #blocked-actions {
+        width: 1fr;
+        height: 3;
+        align: right middle;
+    }
+
+    RunBlockedModal #blocked-actions Button {
+        margin: 0 0 0 1;
+    }
+    """
+
+    def __init__(self, kind: str, planned_count: int, message: str):
+        super().__init__()
+        self.kind = kind
+        self.planned_count = planned_count
+        self.message = message
+
+    def compose(self):
+        with Container(id="blocked-container") as container:
+            container.border_title = "Run blocked"
+            yield Static(
+                f"{self.message}\n\nPlanned {self.kind}: {self.planned_count}",
+                id="blocked-message",
+            )
+            yield Input(
+                placeholder=f"Enter count to approve {self.kind} ({self.planned_count})",
+                id="approval-count",
+            )
+            with Horizontal(id="blocked-actions"):
+                yield Button("Approve", id="approve-btn", variant="primary")
+                yield Button("Cancel", id="cancel-btn")
+
+    def on_mount(self) -> None:
+        self.query_one("#approval-count", Input).focus()
+
+    def _submit_value(self) -> None:
+        raw = self.query_one("#approval-count", Input).value.strip()
+        try:
+            value = int(raw)
+        except ValueError:
+            self.dismiss(None)
+            return
+        if value < 0:
+            self.dismiss(None)
+            return
+        self.dismiss(value)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "approval-count":
+            event.stop()
+            self._submit_value()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "approve-btn":
+            self._submit_value()
+        elif event.button.id == "cancel-btn":
+            self.dismiss(None)
+
+    def key_enter(self) -> None:
+        focused = self.focused
+        if isinstance(focused, Input) and focused.id == "approval-count":
+            self._submit_value()
+        elif isinstance(focused, Button) and focused.id == "approve-btn":
+            self._submit_value()
+        else:
+            # Cancel is the safe default on Enter outside the input.
+            self.dismiss(None)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    def action_force_quit(self) -> None:
+        self.app.exit()
 
 
 class RunTargetItem(ListItem):
@@ -359,6 +473,7 @@ class RunProfileScreen(Screen):
         self._suite_thread: threading.Thread | None = None
         self._started_at: datetime | None = None
         self._last_selection: str | None = None
+        self._last_options: dict | None = None
         self._last_result: dict | None = None
         self._run_id: int = 0
         self._shutdown_requested = False
@@ -484,6 +599,10 @@ class RunProfileScreen(Screen):
         if active_mapping:
             config["mapping"] = self.config_manager.get_mapping_preset(active_mapping)
             config["mapping_preset"] = active_mapping
+        config["protected_files"] = self.config_manager.get_protected_files_for_target(
+            config["target"],
+            extra_paths=config.get("protected_files", []),
+        )
         return config
 
     def _replace_main_panels(self, left: Container, right: Container) -> None:
@@ -660,26 +779,34 @@ class RunProfileScreen(Screen):
         else:
             self._start_suite_run(target_name)
 
-    def _start_profile_run(self, profile_name: str) -> None:
-        options = self._option_values()
+    def _start_profile_run(
+        self,
+        profile_name: str,
+        approve_removals: int | None = None,
+        approve_adds: int | None = None,
+    ) -> None:
+        options = self._option_values() if self._phase == "selection" else dict(self._last_options or self._option_values())
+        self._last_options = dict(options)
         try:
             config = self._prepare_profile_config(profile_name, options)
         except Exception as err:
             self._set_status(str(err))
             return
         dry_run = options["dry_run"]
-        backup_id = None
-        if options["backup"] and not dry_run:
-            try:
-                backup_id = self.backup_manager.create_backup(config["target"], profile_name)
-            except OSError as err:
-                self._set_status(f"Backup failed: {err}")
-                return
+        backup_state: dict[str, str | None] = {"id": None}
+
+        def _before_write() -> None:
+            if options["backup"] and not dry_run:
+                backup_state["id"] = self.backup_manager.create_backup(config["target"], profile_name)
+
         run_id = self._next_run_id()
         self._switch_to_running(profile_name, "profile", dry_run)
         self._syncer = ThreadedSyncer(
             config,
             dry_run=dry_run,
+            approve_removals=approve_removals,
+            approve_adds=approve_adds,
+            before_write=_before_write if (options["backup"] and not dry_run) else None,
             on_progress=lambda current, total, op: self._dispatch_to_app(
                 self._on_progress,
                 run_id,
@@ -694,7 +821,7 @@ class RunProfileScreen(Screen):
                 profile_name,
                 config,
                 options,
-                backup_id,
+                backup_state["id"],
                 results,
                 error,
             ),
@@ -777,16 +904,25 @@ class RunProfileScreen(Screen):
             except (OSError, ValueError) as err:
                 skipped.append((profile_name, str(err)))
                 continue
-            backup_id = None
-            if options["backup"] and not options["dry_run"]:
-                try:
-                    backup_id = self.backup_manager.create_backup(config["target"], profile_name)
-                except OSError as err:
-                    skipped.append((profile_name, f"Backup failed: {err}"))
-                    continue
+            backup_state: dict[str, str | None] = {"id": None}
+
+            def _suite_before_write(target_dir=config["target"], pname=profile_name, state=backup_state) -> None:
+                if options["backup"] and not options["dry_run"]:
+                    try:
+                        state["id"] = self.backup_manager.create_backup(target_dir, pname)
+                    except OSError as err:
+                        raise _SuiteBackupFailed(str(err)) from err
+
             try:
-                results = mcru.run()
+                results = mcru.run(before_write=_suite_before_write if (options["backup"] and not options["dry_run"]) else None)
+            except _SuiteBackupFailed as err:
+                skipped.append((profile_name, f"Backup failed: {err}"))
+                continue
+            except SyncBlocked as err:
+                skipped.append((profile_name, f"BLOCKED ({err.code}): {err.message}"))
+                continue
             except SyncCancelled as err:
+                backup_id = backup_state["id"]
                 results = err.results
                 runs.append((profile_name, config, results))
                 cancelled = True
@@ -798,6 +934,7 @@ class RunProfileScreen(Screen):
                         warnings.append(f"{profile_name} backup finalization failed: {finalize_err}")
                 break
             except Exception as err:
+                backup_id = backup_state["id"]
                 error = err
                 if backup_id:
                     try:
@@ -806,6 +943,7 @@ class RunProfileScreen(Screen):
                         warnings.append(f"{profile_name} backup finalization failed: {finalize_err}")
                 break
 
+            backup_id = backup_state["id"]
             runs.append((profile_name, config, results))
             run_outcome = _classify_outcome(results, [], [], False, None, True)
             if backup_id:
@@ -879,6 +1017,46 @@ class RunProfileScreen(Screen):
             return True
         return False
 
+    def _prompt_blocked_approvals(
+        self,
+        run_id: int,
+        profile_name: str,
+        error: SyncBlocked,
+        prompts: list[tuple[str, int]],
+        approved: dict[str, int | None],
+    ) -> None:
+        if not self._is_active_run(run_id):
+            return
+        if not prompts:
+            self._start_profile_run(
+                profile_name,
+                approve_removals=approved.get("removals"),
+                approve_adds=approved.get("adds"),
+            )
+            return
+
+        kind, planned = prompts[0]
+        remaining = prompts[1:]
+
+        def _on_dismiss(value: int | None) -> None:
+            if not self._is_active_run(run_id):
+                return
+            if value is None or value < planned:
+                if self._phase != "selection":
+                    self._switch_to_selection()
+                else:
+                    try:
+                        self.query_one("#target-listview", ListView).focus()
+                    except Exception:
+                        pass
+                self._set_status(f"Run blocked: {error.message}")
+                return
+            updated_approved = dict(approved)
+            updated_approved[kind] = value
+            self._prompt_blocked_approvals(run_id, profile_name, error, remaining, updated_approved)
+
+        self.app.push_screen(RunBlockedModal(kind, planned, error.message), _on_dismiss)
+
     def _on_profile_complete(
         self,
         run_id: int,
@@ -891,6 +1069,23 @@ class RunProfileScreen(Screen):
     ) -> None:
         if not self._is_active_run(run_id):
             return
+        if isinstance(error, SyncBlocked) and not options.get("dry_run"):
+            blocked_results = results or error.results
+            prompts: list[tuple[str, int]] = []
+            if "--allow-removals" in error.message:
+                prompts.append(("removals", len(blocked_results.get("removed", []))))
+            if "--allow-adds" in error.message:
+                prompts.append(("adds", len(blocked_results.get("added", []))))
+            if prompts:
+                self._last_result = blocked_results
+                self._prompt_blocked_approvals(
+                    run_id,
+                    profile_name,
+                    error,
+                    prompts,
+                    {"removals": None, "adds": None},
+                )
+                return
         if isinstance(error, SyncCancelled) and results is None:
             results = error.results
         report_path = None
@@ -1077,6 +1272,8 @@ def _empty_result_summary() -> dict:
 def _classify_outcome(results: dict, skipped: list, warnings: list, cancelled: bool, error: Exception | None, ran: bool) -> str:
     if cancelled:
         return "cancelled"
+    if results.get("blocked"):
+        return "blocked"
     mutations = sum(len(results.get(key, [])) for key in ("added", "updated", "removed", "dirs_added", "dirs_removed"))
     if results.get("rollback_complete") is False:
         return "partial"
@@ -1092,8 +1289,13 @@ def _classify_outcome(results: dict, skipped: list, warnings: list, cancelled: b
 
 
 def _format_outcome_summary(outcome: str, results: dict | None) -> str:
-    color = {"success": "green", "partial": "yellow", "failed": "red", "cancelled": "yellow"}[outcome]
-    lines = [f"[bold {color}]Outcome: {outcome}[/bold {color}]", "", _format_result_summary(results)]
+    color = {"success": "green", "partial": "yellow", "failed": "red", "cancelled": "yellow", "blocked": "red"}[outcome]
+    lines = [f"[bold {color}]Outcome: {outcome}[/bold {color}]", ""]
+    if results and isinstance(results.get("blocked"), dict):
+        blocked = results["blocked"]
+        lines.append(f"[bold red]BLOCKED: {blocked.get('message', blocked.get('code', 'blocked'))}[/bold red]")
+        lines.append("")
+    lines.append(_format_result_summary(results))
     if results and results.get("rollback_complete") is True:
         lines.extend(["", "[green]Rollback completed; failed changes were restored.[/green]"])
     elif results and results.get("rollback_complete") is False:
