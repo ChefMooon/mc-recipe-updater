@@ -63,6 +63,17 @@ class _BackupAborted(Exception):
     """Internal signal when backup creation fails and stops the run."""
 
 
+def _load_config_manager() -> ConfigManager:
+    """Create a ConfigManager and exit 2 if any configuration file failed to load."""
+    cm = ConfigManager()
+    recovery_errors = getattr(cm, "recovery_errors", ())
+    if recovery_errors:
+        for err in recovery_errors:
+            click.echo(f"❌  {err}")
+        raise click.exceptions.Exit(2)
+    return cm
+
+
 def _find_target_clashes(member_targets: list[tuple[str, str]]) -> dict[str, list[str]]:
     """Return {member_name: [other_names]} for members with equal or nested targets."""
     resolved = [(name, Path(target).resolve()) for name, target in member_targets]
@@ -92,6 +103,54 @@ def _result_outcome(results: dict) -> str:
     return "success"
 
 
+def _has_drift(results: dict) -> bool:
+    """Return True if a plan has any add, update, removal or directory change.
+
+    Protected files are excluded from these lists and do not count as drift.
+    """
+    return any(results.get(key) for key in _RESULT_MUTATION_KEYS)
+
+
+def _result_exit_code(results: dict, dry_run: bool, check: bool) -> int:
+    """Compute the CLI exit code for a single run or quick result."""
+    if results.get("rollback_complete") is False:
+        return 5
+    if results.get("rollback_complete") is True or results.get("errors"):
+        return 1
+    if results.get("blocked"):
+        return 4 if (check or not dry_run) else 0
+    if dry_run and check and _has_drift(results):
+        return 3
+    return 0
+
+
+def _suite_exit_code(
+    runs: list[tuple[str, dict, dict]],
+    skipped_members: list[tuple[str, str]],
+    failed_members: list[tuple[str, str]],
+    dry_run: bool,
+    check: bool,
+) -> int:
+    """Compute the CLI exit code for a suite run using precedence 5, 1, 4, 3, 0."""
+    results = [result for _, _, result in runs]
+    if any(result.get("rollback_complete") is False for result in results):
+        return 5
+    if skipped_members or failed_members:
+        return 1
+    if any(
+        result.get("rollback_complete") is True or result.get("errors")
+        for result in results
+    ):
+        return 1
+    if not runs:
+        return 1
+    if any(result.get("blocked") for result in results):
+        return 4 if (check or not dry_run) else 0
+    if dry_run and check and any(_has_drift(result) for result in results):
+        return 3
+    return 0
+
+
 def _suite_outcome(
     runs: list[tuple[str, dict, dict]],
     skipped_members: list[tuple[str, str]] | None = None,
@@ -99,11 +158,11 @@ def _suite_outcome(
 ) -> str:
     if not runs:
         return "failed"
-    if skipped_members or failed_members:
-        return "partial"
 
     results = [result for _, _, result in runs]
     if any(result.get("rollback_complete") is False for result in results):
+        return "partial"
+    if skipped_members or failed_members:
         return "partial"
     if any(
         result.get("rollback_complete") is True or result.get("errors")
@@ -115,6 +174,8 @@ def _suite_outcome(
             for key in _RESULT_MUTATION_KEYS
         )
         return "partial" if retained_changes else "failed"
+    if any(result.get("blocked") for result in results):
+        return "blocked"
     return "success"
 
 
@@ -352,6 +413,7 @@ def config_set(key, value):
         click.echo(f"✅  Config updated: {key} = {parsed_value}")
     except Exception as err:
         click.echo(f"❌  {err}")
+        raise click.exceptions.Exit(2)
 
 
 @config.command("get")
@@ -370,6 +432,7 @@ def config_get(key):
         value = gc.get(key)
         if value is None:
             click.echo(f"❌  Key not found: {key}")
+            raise click.exceptions.Exit(2)
         else:
             click.echo(f"{key} = {value}")
 
@@ -446,7 +509,7 @@ def reports_view(name):
     if path is None:
         click.echo(f"❌  Report not found: '{name}'")
         click.echo(f"    Use 'mcru reports list' to see available reports.")
-        return
+        raise click.exceptions.Exit(2)
     click.echo(path.read_text())
 
 
@@ -533,7 +596,7 @@ def reports_prune(keep, older_than, delete_all, dry_run, yes):
     if not delete_all and keep is None and older_than is None:
         click.echo("❌  Specify at least one option: --keep N, --older-than DAYS, or --all.")
         click.echo("    Run 'mcru reports prune --help' for usage.")
-        return
+        raise click.exceptions.Exit(2)
 
     rm = ReportManager()
     result = rm.prune_reports(
@@ -612,14 +675,18 @@ def profile_add(name, source, target, parser, description, mapping, target_chang
     Tags help organize and filter profiles. Tags are case-insensitive and normalized to lowercase.
     See 'mcru profile list --filter-tag' to filter by tags.
     """
-    cm = ConfigManager()
-    cm.add_profile(name, source, target, list(parser), description, mapping, target_changelog)
-    
-    # Add tags if provided
-    if tags:
-        tag_list = [tag.strip() for tag in tags.split(",")]
-        for tag in tag_list:
-            cm.update_profile_field(name, "add-tag", tag)
+    cm = _load_config_manager()
+    try:
+        cm.add_profile(name, source, target, list(parser), description, mapping, target_changelog)
+
+        # Add tags if provided
+        if tags:
+            tag_list = [tag.strip() for tag in tags.split(",")]
+            for tag in tag_list:
+                cm.update_profile_field(name, "add-tag", tag)
+    except (ValueError, RuntimeError) as err:
+        click.echo(f"❌  {err}")
+        raise click.exceptions.Exit(2)
     
     click.echo(f"✅  Profile '{name}' saved.")
     click.echo(f"    Source : {source}")
@@ -648,7 +715,7 @@ def profile_list(filter_tag):
     By default, multiple --filter-tag options use OR logic (union of tag groups).
     Within a comma-separated group, default is OR. Add ',+and' to a group to use AND logic.
     """
-    cm = ConfigManager()
+    cm = _load_config_manager()
     
     # Apply filtering if --filter-tag is specified
     if filter_tag:
@@ -684,11 +751,11 @@ def profile_list(filter_tag):
 @click.argument("name")
 def profile_show(name):
     """Show all details for a single saved profile."""
-    cm = ConfigManager()
+    cm = _load_config_manager()
     p = cm.get_profile(name)
     if p is None:
         click.echo(f"❌  Profile '{name}' not found.")
-        return
+        raise click.exceptions.Exit(2)
     click.echo(f"\nProfile : {p['name']}")
     if p.get("description"):
         click.echo(f"Desc    : {p['description']}")
@@ -716,8 +783,12 @@ def profile_show(name):
 @click.argument("name")
 def profile_remove(name):
     """Remove a saved profile."""
-    cm = ConfigManager()
-    cm.remove_profile(name)
+    cm = _load_config_manager()
+    try:
+        cm.remove_profile(name)
+    except (ValueError, RuntimeError) as err:
+        click.echo(f"❌  {err}")
+        raise click.exceptions.Exit(2)
     click.echo(f"🗑️  Profile '{name}' removed.")
 
 
@@ -735,8 +806,12 @@ def profile_update(name, source, target, parser, description, mapping, target_ch
     """Update an existing profile.\n
     Example: mcru profile update myproject ./src ./dist
     """
-    cm = ConfigManager()
-    cm.add_profile(name, source, target, list(parser), description, mapping, target_changelog)
+    cm = _load_config_manager()
+    try:
+        cm.add_profile(name, source, target, list(parser), description, mapping, target_changelog)
+    except (ValueError, RuntimeError) as err:
+        click.echo(f"❌  {err}")
+        raise click.exceptions.Exit(2)
     click.echo(f"✏️  Profile '{name}' updated.")
 
 
@@ -774,12 +849,12 @@ def profile_set(name, description, mapping, target_changelog, parser, source, ta
     Tags are case-insensitive; duplication is prevented automatically.
     Only specified fields are updated; unchanged fields are preserved.
     """
-    cm = ConfigManager()
+    cm = _load_config_manager()
     
     # Check if profile exists
     if cm.get_profile(name) is None:
         click.echo(f"❌  Profile '{name}' not found.")
-        return
+        raise click.exceptions.Exit(2)
     
     changes = []
     
@@ -857,7 +932,7 @@ def profile_set(name, description, mapping, target_changelog, parser, source, ta
     
     if not changes:
         click.echo(f"❌  No changes specified. Use --description, --mapping, --parser, --target-changelog, --source, --target, --add-tags, --remove-tags, --protect, or --unprotect.")
-        return
+        raise click.exceptions.Exit(2)
     
     click.echo(f"✏️  Profile '{name}' updated:")
     for change in changes:
@@ -868,11 +943,11 @@ def profile_set(name, description, mapping, target_changelog, parser, source, ta
 @click.argument("name")
 def profile_verify(name):
     """Verify that a profile's source and target folders exist."""
-    cm = ConfigManager()
+    cm = _load_config_manager()
     p = cm.get_profile(name)
     if p is None:
         click.echo(f"❌  Profile '{name}' not found.")
-        return
+        raise click.exceptions.Exit(2)
     
     source_path = Path(p['source'])
     target_path = Path(p['target'])
@@ -894,6 +969,8 @@ def profile_verify(name):
             click.echo(f"    Source folder does not exist: {p['source']}")
         if not target_exists:
             click.echo(f"    Target folder does not exist: {p['target']}")
+        click.echo()
+        raise click.exceptions.Exit(1)
     click.echo()
 
 
@@ -905,24 +982,24 @@ def profile_snapshot(name):
     Includes full folder/file trees and summary counts. If the profile uses
     a mapping preset, only mapped source/target roots are scanned.
     """
-    cm = ConfigManager()
+    cm = _load_config_manager()
     p = cm.get_profile(name)
     if p is None:
         click.echo(f"❌  Profile '{name}' not found.")
-        return
+        raise click.exceptions.Exit(2)
 
     source_base = Path(p["source"])
     target_base = Path(p["target"])
 
     if not source_base.exists():
         click.echo(f"❌  Source folder does not exist: {p['source']}")
-        return
+        raise click.exceptions.Exit(1)
 
     try:
         scope = _resolve_snapshot_scope(p, cm)
     except (FileNotFoundError, ValueError) as err:
         click.echo(f"❌  {err}")
-        return
+        raise click.exceptions.Exit(2)
 
     source_roots = scope["source_roots"]
     target_roots = scope["target_roots"]
@@ -1019,13 +1096,17 @@ def profile_sort(sort_by, order, dry_run):
       mcru profile sort --sort-by name --order asc
       mcru profile sort --sort-by created_at --order desc --dry-run
     """
-    cm = ConfigManager()
+    cm = _load_config_manager()
 
     if not cm.list_profiles():
         click.echo("No profiles saved yet. Use 'mcru profile add' to create one.")
         return
 
-    result = cm.sort_profiles(sort_by=sort_by, order=order, dry_run=dry_run)
+    try:
+        result = cm.sort_profiles(sort_by=sort_by, order=order, dry_run=dry_run)
+    except (ValueError, RuntimeError) as err:
+        click.echo(f"❌  {err}")
+        raise click.exceptions.Exit(2)
     sorted_profiles = result["profiles"]
     label = "name" if sort_by == "name" else "date created"
     direction = "ascending" if order == "asc" else "descending"
@@ -1072,13 +1153,18 @@ def profile_sort(sort_by, order, dry_run):
               help="Approve up to N planned file removals when blocked by the safety guard.")
 @click.option("--allow-adds", type=click.IntRange(min=0), default=None,
               help="Approve up to N planned file additions when blocked by the safety guard.")
-def run(profile, dry_run, no_report, backup_override, source, target, mapping, target_changelog, allow_removals, allow_adds):
+@click.option("--check", is_flag=True,
+              help="Exit 3 if a dry run detects drift (requires --dry-run).")
+def run(profile, dry_run, no_report, backup_override, source, target, mapping, target_changelog, allow_removals, allow_adds, check):
     """Run a sync job using a saved profile or suite.\n
     If the name matches a suite, all profiles in the suite are run in order
     and a single combined report is produced.\n
     Example: mcru run myproject --dry-run
     """
-    cm = ConfigManager()
+    if check and not dry_run:
+        raise click.UsageError("--check requires --dry-run.")
+
+    cm = _load_config_manager()
     gc = GlobalConfig()
     bm = BackupManager()
     
@@ -1097,7 +1183,7 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
         if suite is None:
             click.echo(f"❌  '{profile}' not found. "
                        "Run 'mcru profile list' to see profiles or 'mcru suite list' for suites.")
-            return
+            raise click.exceptions.Exit(2)
 
         if allow_removals is not None or allow_adds is not None:
             raise click.UsageError("--allow-removals and --allow-adds cannot be used with a suite.")
@@ -1131,6 +1217,7 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
         skipped_members = []
         failed_members = []
         created_backup_ids: list[str] = []
+        any_member_succeeded = False
         suite_members = list(suite["profiles"])
         for idx, pname in enumerate(suite_members):
             if pname in target_clashes:
@@ -1221,6 +1308,8 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
 
             backup_id = backup_state["id"]
             run_outcome = _result_outcome(results)
+            if run_outcome == "success":
+                any_member_succeeded = True
             if backup_id:
                 bm.finalize_backup(backup_id, "success" if run_outcome == "success" else "failed")
 
@@ -1230,7 +1319,7 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
                 writer = TargetChangelogWriter(pcfg["target"], pname)
                 writer.write(results, pcfg)
 
-        if created_backup_ids:
+        if created_backup_ids and any_member_succeeded:
             bm.rotate_backups(max_backups, protect_ids=set(created_backup_ids))
 
         outcome = _suite_outcome(runs, skipped_members, failed_members)
@@ -1254,8 +1343,9 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
         ]
         if changelog_profiles and not dry_run:
             click.echo(f"\n📋  Changelog updated for: {', '.join(changelog_profiles)}")
-        if outcome != "success":
-            raise click.exceptions.Exit(1)
+        exit_code = _suite_exit_code(runs, skipped_members, failed_members, dry_run, check)
+        if exit_code != 0:
+            raise click.exceptions.Exit(exit_code)
         return
 
     # ── Single profile run ─────────────────────────────────────────
@@ -1272,7 +1362,7 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
             config["mapping"] = cm.get_mapping_preset(active_mapping)
         except (FileNotFoundError, ValueError) as err:
             click.echo(f"❌  {err}")
-            return
+            raise click.exceptions.Exit(2)
         config["mapping_preset"] = active_mapping
 
     click.echo(f"\n🔍  Running profile: {profile}")
@@ -1355,8 +1445,9 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
         if writer.write(results, config):
             changelog_path = Path(config["target"]) / TargetChangelogWriter.CHANGELOG_FILENAME
             click.echo(f"\n📋  Changelog updated: {changelog_path}")
-    if outcome != "success" and not (dry_run and outcome == "blocked"):
-        raise click.exceptions.Exit(1)
+    exit_code = _result_exit_code(results, dry_run, check)
+    if exit_code != 0:
+        raise click.exceptions.Exit(exit_code)
 
 
 # ──────────────────────────────────────────────
@@ -1376,11 +1467,15 @@ def suite_add(name, description):
     """Create a new empty suite.\n
     Example: mcru suite add full-sync -d "Sync all mods"
     """
-    cm = ConfigManager()
+    cm = _load_config_manager()
     if cm.get_suite(name):
         click.echo(f"⚠️  Suite '{name}' already exists. Use 'suite remove' then 'suite add' to recreate it.")
-        return
-    cm.save_suite(name, description=description)
+        raise click.exceptions.Exit(2)
+    try:
+        cm.save_suite(name, description=description)
+    except (ValueError, RuntimeError) as err:
+        click.echo(f"❌  {err}")
+        raise click.exceptions.Exit(2)
     click.echo(f"✅  Suite '{name}' created.")
 
 
@@ -1388,19 +1483,19 @@ def suite_add(name, description):
 @click.argument("name")
 def suite_remove(name):
     """Delete a suite. The profiles within it are not affected."""
-    cm = ConfigManager()
+    cm = _load_config_manager()
     try:
         cm.delete_suite(name)
-    except ValueError as err:
+    except (ValueError, RuntimeError) as err:
         click.echo(f"❌  {err}")
-        return
+        raise click.exceptions.Exit(2)
     click.echo(f"🗑️  Suite '{name}' removed.")
 
 
 @suite.command("list")
 def suite_list():
     """List all saved suites."""
-    cm = ConfigManager()
+    cm = _load_config_manager()
     suites = cm.list_suites()
     if not suites:
         click.echo("No suites saved yet. Use 'mcru suite add <name>' to create one.")
@@ -1417,11 +1512,11 @@ def suite_list():
 @click.argument("name")
 def suite_show(name):
     """Show the ordered profile list for a suite."""
-    cm = ConfigManager()
+    cm = _load_config_manager()
     s = cm.get_suite(name)
     if s is None:
         click.echo(f"❌  Suite '{name}' not found.")
-        return
+        raise click.exceptions.Exit(2)
     profiles = s.get("profiles", [])
     click.echo(f"\nSuite : {s['name']}")
     if s.get("description"):
@@ -1443,12 +1538,12 @@ def suite_update(name, description):
     """Update a suite's description.\n
     Example: mcru suite update full-sync -d "New description"
     """
-    cm = ConfigManager()
+    cm = _load_config_manager()
     try:
         cm.update_suite_description(name, description)
-    except ValueError as err:
+    except (ValueError, RuntimeError) as err:
         click.echo(f"\u274c  {err}")
-        return
+        raise click.exceptions.Exit(2)
     click.echo(f"\u2705  Suite '{name}' description updated.")
 
 
@@ -1459,12 +1554,12 @@ def suite_add_profile(suite_name, profile_name):
     """Append a profile to a suite.\n
     Example: mcru suite add-profile full-sync mod-a
     """
-    cm = ConfigManager()
+    cm = _load_config_manager()
     try:
         cm.add_profile_to_suite(suite_name, profile_name)
-    except ValueError as err:
+    except (ValueError, RuntimeError) as err:
         click.echo(f"❌  {err}")
-        return
+        raise click.exceptions.Exit(2)
     click.echo(f"✅  Profile '{profile_name}' added to suite '{suite_name}'.")
 
 
@@ -1475,12 +1570,12 @@ def suite_remove_profile(suite_name, profile_name):
     """Remove a profile from a suite. The profile itself is not deleted.\n
     Example: mcru suite remove-profile full-sync mod-a
     """
-    cm = ConfigManager()
+    cm = _load_config_manager()
     try:
         cm.remove_profile_from_suite(suite_name, profile_name)
-    except ValueError as err:
+    except (ValueError, RuntimeError) as err:
         click.echo(f"❌  {err}")
-        return
+        raise click.exceptions.Exit(2)
     click.echo(f"🗑️  Profile '{profile_name}' removed from suite '{suite_name}'.")
 
 
@@ -1492,12 +1587,12 @@ def suite_reorder(suite_name, profile_name, position):
     """Move a profile to a specific position in a suite (1-based).\n
     Example: mcru suite reorder full-sync mod-a 1
     """
-    cm = ConfigManager()
+    cm = _load_config_manager()
     try:
         cm.reorder_profile_in_suite(suite_name, profile_name, position)
-    except ValueError as err:
+    except (ValueError, RuntimeError) as err:
         click.echo(f"❌  {err}")
-        return
+        raise click.exceptions.Exit(2)
     click.echo(f"✅  '{profile_name}' moved to position {position} in suite '{suite_name}'.")
 
 
@@ -1518,11 +1613,16 @@ def suite_reorder(suite_name, profile_name, position):
               help="Approve up to N planned file removals when blocked by the safety guard.")
 @click.option("--allow-adds", type=click.IntRange(min=0), default=None,
               help="Approve up to N planned file additions when blocked by the safety guard.")
-def quick(source, target, dry_run, parser, mapping, backup_override, allow_removals, allow_adds):
+@click.option("--check", is_flag=True,
+              help="Exit 3 if a dry run detects drift (requires --dry-run).")
+def quick(source, target, dry_run, parser, mapping, backup_override, allow_removals, allow_adds, check):
     """Quick one-off compare without saving a profile.\n
     Example: mcru quick ./src ./dist --dry-run
     """
-    cm = ConfigManager()
+    if check and not dry_run:
+        raise click.UsageError("--check requires --dry-run.")
+
+    cm = _load_config_manager()
     gc = GlobalConfig()
     bm = BackupManager()
     backup_enabled = gc.get("backup.enabled", True)
@@ -1538,7 +1638,12 @@ def quick(source, target, dry_run, parser, mapping, backup_override, allow_remov
             config["mapping_preset"] = mapping
         except (FileNotFoundError, ValueError) as err:
             click.echo(f"❌  {err}")
-            return
+            raise click.exceptions.Exit(2)
+
+    target_path = Path(target)
+    if not target_path.exists():
+        click.echo(f"❌  Target folder does not exist: {target}")
+        raise click.exceptions.Exit(1)
 
     config["protected_files"] = cm.get_protected_files_for_target(target)
 
@@ -1584,8 +1689,9 @@ def quick(source, target, dry_run, parser, mapping, backup_override, allow_remov
             bm.rotate_backups(max_backups, protect_ids={backup_id})
     reporter = Reporter("quick-run", config, results, dry_run=dry_run, outcome=outcome)
     reporter.print_summary()
-    if outcome != "success" and not (dry_run and outcome == "blocked"):
-        raise click.exceptions.Exit(1)
+    exit_code = _result_exit_code(results, dry_run, check)
+    if exit_code != 0:
+        raise click.exceptions.Exit(exit_code)
 
 
 # ──────────────────────────────────────────────
@@ -1641,7 +1747,7 @@ def backup_view(backup_id):
         contents = bm.view_backup_contents(backup_id)
     except ValueError as err:
         click.echo(f"❌  {err}")
-        return
+        raise click.exceptions.Exit(2)
     
     # Calculate total size
     total_size = sum(size for _, size in contents)
@@ -1678,9 +1784,10 @@ def backup_restore(backup_id, target, yes):
     
     try:
         entry = bm.get_backup(backup_id)
+        contents = bm.view_backup_contents(backup_id)
     except ValueError as err:
         click.echo(f"❌  {err}")
-        return
+        raise click.exceptions.Exit(2)
     
     restore_path = target if target else entry.target
     
@@ -1689,7 +1796,7 @@ def backup_restore(backup_id, target, yes):
     click.echo(f"    Backup ID    : {entry.id}")
     click.echo(f"    Created      : {entry.created_at}")
     click.echo(f"    Restore to   : {restore_path}")
-    click.echo(f"    Target files : {len(bm.view_backup_contents(backup_id))}")
+    click.echo(f"    Target files : {len(contents)}")
     
     if not yes:
         if not click.confirm("\n🤔  This will overwrite files at the target path. Continue?"):
@@ -1701,12 +1808,14 @@ def backup_restore(backup_id, target, yes):
         click.echo(f"\n✅  Backup restored successfully.")
     except (ValueError, OSError) as err:
         click.echo(f"\n❌  Restore failed: {err}")
+        raise click.exceptions.Exit(1)
 
 
 @backup.command("delete")
 @click.argument("backup_id")
 @click.option("--force", "-f", is_flag=True, help="Delete even if pinned.")
-def backup_delete(backup_id, force):
+@click.option("--yes", "-y", is_flag=True, help="Confirm deletion without prompting.")
+def backup_delete(backup_id, force, yes):
     """Delete a backup."""
     bm = BackupManager()
     
@@ -1714,21 +1823,22 @@ def backup_delete(backup_id, force):
         entry = bm.get_backup(backup_id)
     except ValueError as err:
         click.echo(f"❌  {err}")
-        return
+        raise click.exceptions.Exit(2)
     
     if entry.pinned and not force:
         click.echo(f"❌  Backup '{backup_id}' is pinned. Use 'mcru backup unpin {backup_id}' first or pass --force.")
-        return
+        raise click.exceptions.Exit(2)
     
-    if not click.confirm(f"Are you sure you want to delete {backup_id}?", default=False):
-        click.echo("Cancelled.")
-        return
+    if not yes:
+        click.echo("❌  --yes is required to delete a backup.")
+        raise click.exceptions.Exit(2)
     
     try:
         bm.delete_backup(backup_id, force=force)
         click.echo(f"✅  Backup deleted.")
     except ValueError as err:
         click.echo(f"❌  {err}")
+        raise click.exceptions.Exit(1)
 
 
 @backup.command("pin")
@@ -1745,6 +1855,7 @@ def backup_pin(backup_id, note):
             click.echo(f"    Note: {note}")
     except ValueError as err:
         click.echo(f"❌  {err}")
+        raise click.exceptions.Exit(2)
 
 
 @backup.command("unpin")
@@ -1758,6 +1869,7 @@ def backup_unpin(backup_id):
         click.echo(f"✅  Backup unpinned: {backup_id}")
     except ValueError as err:
         click.echo(f"❌  {err}")
+        raise click.exceptions.Exit(2)
 
 
 @backup.command("note")
@@ -1773,6 +1885,7 @@ def backup_note(backup_id, text):
         click.echo(f"    Note: {text}")
     except ValueError as err:
         click.echo(f"❌  {err}")
+        raise click.exceptions.Exit(2)
 
 
 @backup.command("prune")
@@ -1785,7 +1898,7 @@ def backup_prune(keep, pinned, dry_run):
     
     if keep is None:
         click.echo("❌  --keep is required (number of backups to keep).")
-        return
+        raise click.exceptions.Exit(2)
     
     if dry_run:
         entries = bm.list_backups()
@@ -1802,14 +1915,18 @@ def backup_prune(keep, pinned, dry_run):
             click.echo(f"  - {entry.id}")
         click.echo()
     else:
-        deleted = bm.prune_backups(keep=keep, include_pinned=pinned)
+        try:
+            deleted = bm.prune_backups(keep=keep, include_pinned=pinned)
+        except (ValueError, RuntimeError) as err:
+            click.echo(f"❌  {err}")
+            raise click.exceptions.Exit(1)
         click.echo(f"✅  Pruned {deleted} backup(s).")
 
 
 def main():
     """Run the CLI with lossless escapes for characters a stream cannot encode."""
     for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure") and not stream.isatty():
+        if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="backslashreplace")
     cli()
 

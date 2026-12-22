@@ -908,6 +908,7 @@ class RunProfileScreen(Screen):
         cancelled = False
         error = None
         created_backup_ids: list[str] = []
+        any_member_succeeded = False
         prepared_configs = prepared_configs or {}
         for profile_name in suite.get("profiles", []):
             if cancel_event.is_set():
@@ -978,6 +979,8 @@ class RunProfileScreen(Screen):
             backup_id = backup_state["id"]
             runs.append((profile_name, config, results))
             run_outcome = _classify_outcome(results, [], [], False, None, True)
+            if run_outcome == "success":
+                any_member_succeeded = True
             if backup_id:
                 try:
                     self.backup_manager.finalize_backup(
@@ -991,7 +994,7 @@ class RunProfileScreen(Screen):
                 except Exception as err:
                     warnings.append(f"{profile_name} changelog failed: {err}")
 
-        if created_backup_ids:
+        if created_backup_ids and any_member_succeeded:
             try:
                 self.backup_manager.rotate_backups(
                     self.global_config.get("backup.max_backups", 10),
@@ -1268,6 +1271,9 @@ def _aggregate_results(results_list: list[dict]) -> dict:
         aggregate["rollback_complete"] = all(rollback_results)
     if recovery_paths:
         aggregate["recovery_paths"] = recovery_paths
+    blocked_entries = [results["blocked"] for results in results_list if results.get("blocked")]
+    if blocked_entries:
+        aggregate["blocked"] = blocked_entries[0]
     return aggregate
 
 
@@ -1314,8 +1320,6 @@ def _empty_result_summary() -> dict:
 def _classify_outcome(results: dict, skipped: list, warnings: list, cancelled: bool, error: Exception | None, ran: bool) -> str:
     if cancelled:
         return "cancelled"
-    if results.get("blocked"):
-        return "blocked"
     mutations = sum(len(results.get(key, [])) for key in ("added", "updated", "removed", "dirs_added", "dirs_removed"))
     if results.get("rollback_complete") is False:
         return "partial"
@@ -1327,6 +1331,8 @@ def _classify_outcome(results: dict, skipped: list, warnings: list, cancelled: b
         return "partial" if mutations else "failed"
     if warnings or skipped:
         return "partial" if ran else "failed"
+    if results.get("blocked"):
+        return "blocked"
     return "success"
 
 

@@ -523,7 +523,7 @@ class TestBackupCLIIntegration:
 
         result = CliRunner().invoke(cli_module.cli, ["run", "suite", "--no-report"])
 
-        assert result.exit_code == 1
+        assert result.exit_code == 5
         assert outcomes == ["partial"]
         backups = backup_manager.list_backups(profile="profile")
         assert len(backups) == 1
