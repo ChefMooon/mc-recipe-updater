@@ -252,13 +252,13 @@ def test_before_write_failure_writes_nothing_and_no_rescan(tmp_path, monkeypatch
     original_scan_dirs = syncer._scan_all_dirs
     scan_calls = []
 
-    def tracking_scan(folder):
+    def tracking_scan(folder, **kwargs):
         scan_calls.append(("scan", folder))
-        return original_scan(folder)
+        return original_scan(folder, **kwargs)
 
-    def tracking_scan_dirs(folder):
+    def tracking_scan_dirs(folder, **kwargs):
         scan_calls.append(("dirs", folder))
-        return original_scan_dirs(folder)
+        return original_scan_dirs(folder, **kwargs)
 
     monkeypatch.setattr(syncer, "_scan", tracking_scan)
     monkeypatch.setattr(syncer, "_scan_all_dirs", tracking_scan_dirs)

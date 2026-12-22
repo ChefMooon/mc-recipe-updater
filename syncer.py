@@ -19,7 +19,7 @@ import shutil
 import tempfile
 from threading import Event
 from typing import Callable
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from registry import get_parser, list_parsers
 
 
@@ -38,7 +38,10 @@ class SyncBlocked(Exception):
         super().__init__(message)
         self.code = code
         self.message = message
-        self.results = _copy_results(results or _empty_results())
+        copied = _copy_results(results or _empty_results())
+        if not isinstance(copied.get("blocked"), dict):
+            copied["blocked"] = {"code": code, "message": message}
+        self.results = copied
 
 
 _CAPTURE_FILE_STATE = object()
@@ -74,6 +77,128 @@ def _normalize_rel_posix(path_str: str) -> str:
     cleaned = str(path_str).replace("\\", "/").strip()
     parts = [p for p in cleaned.split("/") if p and p != "."]
     return "/".join(parts)
+
+
+def _path_key(rel_path: str) -> str:
+    """Return a comparison key for relative paths (case-insensitive on Windows)."""
+    return rel_path.lower() if os.name == "nt" else rel_path
+
+
+def _is_git_name(name: str) -> bool:
+    """Return True if a single path component is '.git' (case-insensitive on Windows)."""
+    return (name.lower() if os.name == "nt" else name) == ".git"
+
+
+def _has_git_part(rel_path: str | Path) -> bool:
+    """Return True if any component of rel_path is '.git' (case-insensitive on Windows)."""
+    if isinstance(rel_path, Path):
+        parts = rel_path.parts
+    else:
+        parts = rel_path.replace("\\", "/").split("/")
+    return any(_is_git_name(part) for part in parts if part)
+
+
+def _is_within_root(candidate: Path, root: Path) -> bool:
+    """Return True if resolved candidate is equal to or inside resolved root."""
+    try:
+        candidate.relative_to(root)
+        return True
+    except ValueError:
+        if os.name != "nt":
+            return False
+        cand_parts = candidate.parts
+        root_parts = root.parts
+        if len(cand_parts) < len(root_parts):
+            return False
+        return tuple(p.lower() for p in cand_parts[:len(root_parts)]) == tuple(p.lower() for p in root_parts)
+
+
+def _validate_relative_target_path(raw_value: str, target_root: Path, label: str = "target path") -> str:
+    """Validate that a target_roots entry or destination path is relative and inside target_root.
+
+    Raises SyncBlocked('unsafe_target_root', ...) for escapes, absolute,
+    drive-relative, or rooted paths. Never approvable, including dry runs.
+    """
+    if not isinstance(raw_value, str):
+        raise SyncBlocked(
+            "unsafe_target_root",
+            f"Unsafe {label}: expected a relative path string, got {raw_value!r}.",
+        )
+    raw = raw_value.strip()
+    if not raw:
+        raise SyncBlocked(
+            "unsafe_target_root",
+            f"Unsafe {label}: path cannot be empty.",
+        )
+
+    win = PureWindowsPath(raw)
+    if win.drive or win.root or win.is_absolute():
+        raise SyncBlocked(
+            "unsafe_target_root",
+            f"Unsafe {label} '{raw_value}': must be a relative path inside the target folder.",
+        )
+
+    posix_raw = raw.replace("\\", "/")
+    if PurePosixPath(posix_raw).is_absolute() or posix_raw.startswith("/"):
+        raise SyncBlocked(
+            "unsafe_target_root",
+            f"Unsafe {label} '{raw_value}': must be a relative path inside the target folder.",
+        )
+
+    raw_parts = [part for part in posix_raw.split("/") if part and part != "."]
+    if any(part == ".." for part in raw_parts):
+        raise SyncBlocked(
+            "unsafe_target_root",
+            f"Unsafe {label} '{raw_value}': '..' traversal is not allowed.",
+        )
+
+    resolved_dest = (target_root / "/".join(raw_parts)).resolve() if raw_parts else target_root.resolve()
+    if not _is_within_root(resolved_dest, target_root.resolve()):
+        raise SyncBlocked(
+            "unsafe_target_root",
+            f"Unsafe {label} '{raw_value}': resolves outside target folder '{target_root}'.",
+        )
+
+    return "/".join(raw_parts)
+
+
+def _strict_walk(folder: Path, *, is_source: bool) -> tuple[list[tuple[Path, str]], list[str]]:
+    """Walk folder strictly without ignoring unreadable directories.
+
+    Skips .git files and folders at any depth (case-insensitive on Windows).
+    Raises SyncBlocked('unreadable_source', ...) for source scan errors and
+    re-raises OSError for target scan errors.
+    """
+    files: list[tuple[Path, str]] = []
+    dirs: list[str] = []
+    if not folder.exists():
+        return files, dirs
+
+    def _on_error(err: OSError) -> None:
+        if is_source:
+            raise SyncBlocked("unreadable_source", f"Could not read source folder: {err}") from err
+        raise err
+
+    try:
+        for dirpath, dirnames, filenames in os.walk(folder, onerror=_on_error):
+            dirnames[:] = [d for d in dirnames if not _is_git_name(d)]
+            current = Path(dirpath)
+            if current != folder:
+                dirs.append(current.relative_to(folder).as_posix())
+            for filename in filenames:
+                if _is_git_name(filename):
+                    continue
+                full_path = current / filename
+                rel = full_path.relative_to(folder).as_posix()
+                files.append((full_path, rel))
+    except SyncBlocked:
+        raise
+    except OSError as err:
+        if is_source:
+            raise SyncBlocked("unreadable_source", f"Could not read source folder: {err}") from err
+        raise
+
+    return files, dirs
 
 
 def _validate_sync_roots(source: Path, target: Path) -> tuple[Path, Path]:
@@ -293,6 +418,8 @@ class MCRU:
             for p in config.get("protected_files", [])
             if _normalize_rel_posix(p)
         }
+        self._protected_file_keys = {_path_key(p) for p in self.protected_files}
+        self._target_protected_keys = {_path_key(p) for p in self.TARGET_PROTECTED_FILES}
         self.dry_run = dry_run
         self.progress_callback = progress_callback or (lambda current, total, operation: None)
         self.cancel_event = cancel_event
@@ -338,9 +465,10 @@ class MCRU:
         return self._apply_plan(plan)
 
     def _is_protected_path(self, rel_path: str, target_protect_globs: list[str] = ()) -> bool:
-        if rel_path in self.TARGET_PROTECTED_FILES:
+        key = _path_key(rel_path)
+        if key in self._target_protected_keys:
             return True
-        if rel_path in self.protected_files:
+        if key in self._protected_file_keys:
             return True
         if target_protect_globs and self._matches_globs(Path(rel_path), target_protect_globs):
             return True
@@ -508,67 +636,91 @@ class MCRU:
     def _build_default_plan(self) -> dict:
         """Scan source and target and build the sync plan for default mirroring."""
         self._progress(0, 0, "Scanning source")
-        source_files = self._scan(self.source)
+        source_files = self._scan(self.source, is_source=True)
         self._check_cancel()
         self._progress(0, 0, "Scanning target")
-        target_files = self._scan(self.target)
+        target_files = self._scan(self.target, is_source=False)
         self._check_cancel()
 
+        source_by_key: dict[str, str] = {}
+        for rel_path in source_files:
+            key = _path_key(rel_path)
+            if key in source_by_key and source_by_key[key] != rel_path:
+                raise ValueError(
+                    f"Source path case conflict: '{source_by_key[key]}' and '{rel_path}'."
+                )
+            source_by_key[key] = rel_path
+
+        target_by_key: dict[str, str] = {}
+        for rel_path in target_files:
+            key = _path_key(rel_path)
+            target_by_key.setdefault(key, rel_path)
+
+        source_to_target: dict[str, str] = {}
         to_add = []
         to_update = []
         to_remove = []
         unchanged = []
         protected = []
 
-        total_source = len(source_files)
-        for index, rel_path in enumerate(source_files, 1):
+        total_source = len(source_by_key)
+        for index, (key, src_rel) in enumerate(source_by_key.items(), 1):
             self._check_cancel()
             self._progress(index, total_source, "Comparing files")
-            if rel_path not in target_files:
-                to_add.append(rel_path)
+            if key not in target_by_key:
+                _validate_relative_target_path(src_rel, self.target, "destination path")
+                to_add.append(src_rel)
+                source_to_target[src_rel] = src_rel
             else:
-                src_hash = self._hash_file(self.source / rel_path)
-                tgt_hash = self._hash_file(self.target / rel_path)
+                tgt_rel = target_by_key[key]
+                src_hash = self._hash_file(self.source / src_rel)
+                tgt_hash = self._hash_file(self.target / tgt_rel)
                 if src_hash != tgt_hash:
-                    if self._is_protected_path(rel_path):
-                        protected.append(rel_path)
+                    if self._is_protected_path(tgt_rel):
+                        protected.append(tgt_rel)
                     else:
-                        to_update.append(rel_path)
+                        _validate_relative_target_path(tgt_rel, self.target, "destination path")
+                        # Keep target's existing casing on updates.
+                        to_update.append(tgt_rel)
+                        source_to_target[tgt_rel] = src_rel
                 else:
-                    unchanged.append(rel_path)
+                    unchanged.append(tgt_rel)
 
         removable_target_count = 0
-        total_target = len(target_files)
-        for index, rel_path in enumerate(target_files, 1):
+        total_target = len(target_by_key)
+        for index, (key, tgt_rel) in enumerate(target_by_key.items(), 1):
             self._check_cancel()
             self._progress(index, total_target, "Finding removals")
-            is_protected = self._is_protected_path(rel_path)
+            is_protected = self._is_protected_path(tgt_rel)
             if not is_protected:
                 removable_target_count += 1
-            if rel_path not in source_files:
+            if key not in source_by_key:
                 if is_protected:
-                    protected.append(rel_path)
+                    protected.append(tgt_rel)
                 else:
-                    to_remove.append(rel_path)
+                    to_remove.append(tgt_rel)
 
-        source_dirs = self._scan_all_dirs(self.source)
+        source_dirs = self._scan_all_dirs(self.source, is_source=True)
         self._check_cancel()
-        target_dirs = self._scan_all_dirs(self.target)
+        target_dirs = self._scan_all_dirs(self.target, is_source=False)
         self._check_cancel()
 
-        dirs_to_add = sorted(d for d in source_dirs if d not in target_dirs)
-        to_remove_set = set(to_remove)
+        source_dir_by_key = {_path_key(d): d for d in source_dirs}
+        target_dir_by_key = {_path_key(d): d for d in target_dirs}
+
+        dirs_to_add = [d for key, d in sorted(source_dir_by_key.items()) if key not in target_dir_by_key]
+        to_remove_keys = {_path_key(p) for p in to_remove}
         dirs_to_remove = []
-        for rel_dir in sorted(target_dirs, reverse=True):
-            if rel_dir in source_dirs:
+        for key, rel_dir in sorted(target_dir_by_key.items(), reverse=True):
+            if key in source_dir_by_key:
                 continue
-            prefix = rel_dir + "/"
-            files_inside = [f for f in target_files if f.startswith(prefix)]
-            if not files_inside or all(path in to_remove_set for path in files_inside):
+            prefix_key = key + "/"
+            files_inside = [f for fkey, f in target_by_key.items() if fkey.startswith(prefix_key)]
+            if not files_inside or all(_path_key(path) in to_remove_keys for path in files_inside):
                 dirs_to_remove.append(rel_dir)
 
         return {
-            "source_to_target": {rel: rel for rel in source_files},
+            "source_to_target": source_to_target,
             "to_add": to_add,
             "to_update": to_update,
             "to_remove": to_remove,
@@ -576,8 +728,8 @@ class MCRU:
             "protected": protected,
             "dirs_to_add": dirs_to_add,
             "dirs_to_remove": dirs_to_remove,
-            "source_count": len(source_files),
-            "target_count": len(target_files),
+            "source_count": len(source_by_key),
+            "target_count": len(target_by_key),
             "removable_target_count": removable_target_count,
             "categories": [],
             "empty_categories": [],
@@ -590,63 +742,82 @@ class MCRU:
         target_protect_globs = self.mapping.get("target_protect_globs", [])
         self._check_cancel()
         self._progress(0, 0, "Scanning target")
-        target_files = self._scan(self.target)
+        target_files = self._scan(self.target, is_source=False)
         self._check_cancel()
 
+        target_by_key: dict[str, str] = {}
+        for rel_path in target_files:
+            target_by_key.setdefault(_path_key(rel_path), rel_path)
+
+        mapped_by_key: dict[str, tuple[str, str]] = {}
+        for target_rel, source_rel in source_to_target.items():
+            mapped_by_key[_path_key(target_rel)] = (target_rel, source_rel)
+
+        plan_source_to_target: dict[str, str] = {}
         to_add = []
         to_update = []
         to_remove = []
         unchanged = []
         protected = []
 
-        total_mapped = len(source_to_target)
-        for index, (target_rel, source_rel) in enumerate(source_to_target.items(), 1):
+        total_mapped = len(mapped_by_key)
+        for index, (tkey, (target_rel, source_rel)) in enumerate(mapped_by_key.items(), 1):
             self._check_cancel()
             self._progress(index, total_mapped, "Comparing mapped files")
-            if target_rel not in target_files:
+            if tkey not in target_by_key:
+                _validate_relative_target_path(target_rel, self.target, "destination path")
                 to_add.append(target_rel)
+                plan_source_to_target[target_rel] = source_rel
             else:
+                actual_tgt_rel = target_by_key[tkey]
                 src_hash = self._hash_file(self.source / source_rel)
-                tgt_hash = self._hash_file(self.target / target_rel)
+                tgt_hash = self._hash_file(self.target / actual_tgt_rel)
                 if src_hash != tgt_hash:
-                    if self._is_protected_path(target_rel, target_protect_globs):
-                        protected.append(target_rel)
+                    if self._is_protected_path(actual_tgt_rel, target_protect_globs):
+                        protected.append(actual_tgt_rel)
                     else:
-                        to_update.append(target_rel)
+                        _validate_relative_target_path(actual_tgt_rel, self.target, "destination path")
+                        # Keep target's existing casing on updates.
+                        to_update.append(actual_tgt_rel)
+                        plan_source_to_target[actual_tgt_rel] = source_rel
                 else:
-                    unchanged.append(target_rel)
+                    unchanged.append(actual_tgt_rel)
 
-        removable_target_files = set()
-        total_target = len(target_files)
-        for index, rel_path in enumerate(target_files, 1):
+        removable_target_keys: set[str] = set()
+        total_target = len(target_by_key)
+        for index, (tkey, tgt_rel) in enumerate(target_by_key.items(), 1):
             self._check_cancel()
             self._progress(index, total_target, "Finding removals")
-            is_protected = self._is_protected_path(rel_path, target_protect_globs)
+            is_protected = self._is_protected_path(tgt_rel, target_protect_globs)
             if not is_protected:
-                removable_target_files.add(rel_path)
-            if rel_path not in source_to_target:
+                removable_target_keys.add(tkey)
+            if tkey not in mapped_by_key:
                 if is_protected:
-                    protected.append(rel_path)
+                    protected.append(tgt_rel)
                 else:
-                    to_remove.append(rel_path)
+                    to_remove.append(tgt_rel)
 
         category_map = self.mapping.get("category_map", {})
         target_roots = self.mapping.get("target_roots", {})
         categories = []
         empty_categories = []
         for source_category, target_category in category_map.items():
-            target_root = _normalize_rel_posix(target_roots.get(target_category, ""))
-            if target_root:
-                prefix = target_root + "/"
+            raw_root = target_roots.get(target_category)
+            target_root = _validate_relative_target_path(
+                raw_root, self.target, f"target_roots[{target_category!r}]"
+            )
+            target_root_key = _path_key(target_root)
+            if target_root_key:
+                prefix_key = target_root_key + "/"
                 cat_target_count = sum(
-                    1 for f in target_files if f == target_root or f.startswith(prefix)
+                    1 for fkey in target_by_key if fkey == target_root_key or fkey.startswith(prefix_key)
                 )
                 cat_removable_count = sum(
-                    1 for f in removable_target_files if f == target_root or f.startswith(prefix)
+                    1 for fkey in removable_target_keys if fkey == target_root_key or fkey.startswith(prefix_key)
                 )
             else:
-                cat_target_count = len(target_files)
-                cat_removable_count = len(removable_target_files)
+                cat_target_count = len(target_by_key)
+                cat_removable_count = len(removable_target_keys)
 
             src_count = category_source_counts.get(source_category, 0)
             categories.append({
@@ -658,7 +829,7 @@ class MCRU:
                 empty_categories.append((source_category, cat_removable_count))
 
         return {
-            "source_to_target": source_to_target,
+            "source_to_target": plan_source_to_target,
             "to_add": to_add,
             "to_update": to_update,
             "to_remove": to_remove,
@@ -666,9 +837,9 @@ class MCRU:
             "protected": protected,
             "dirs_to_add": [],
             "dirs_to_remove": [],
-            "source_count": len(source_to_target),
-            "target_count": len(target_files),
-            "removable_target_count": len(removable_target_files),
+            "source_count": len(mapped_by_key),
+            "target_count": len(target_by_key),
+            "removable_target_count": len(removable_target_keys),
             "categories": categories,
             "empty_categories": empty_categories,
         }
@@ -790,26 +961,23 @@ class MCRU:
     # Internals
     # ──────────────────────────────────────────────
 
-    def _scan(self, folder: Path) -> dict:
-        """Return {relative_path_str: stat} for all files under folder."""
+    def _scan(self, folder: Path, is_source: bool = False) -> dict:
+        """Return {relative_path_str: stat} for all non-.git files under folder."""
         result = {}
-        if not folder.exists():
-            return result
-        for f in folder.rglob("*"):
-            if f.is_file():
-                rel = f.relative_to(folder).as_posix()
-                result[rel] = f.stat()
+        files, _ = _strict_walk(folder, is_source=is_source)
+        for full_path, rel in files:
+            try:
+                result[rel] = full_path.stat()
+            except OSError as err:
+                if is_source:
+                    raise SyncBlocked("unreadable_source", f"Could not stat source file '{rel}': {err}") from err
+                raise
         return result
 
-    def _scan_all_dirs(self, folder: Path) -> set:
-        """Return a set of relative dir path strings for all directories under folder."""
-        result = set()
-        if not folder.exists():
-            return result
-        for d in folder.rglob("*"):
-            if d.is_dir():
-                result.add(d.relative_to(folder).as_posix())
-        return result
+    def _scan_all_dirs(self, folder: Path, is_source: bool = False) -> set:
+        """Return a set of relative dir path strings for all non-.git directories under folder."""
+        _, dirs = _strict_walk(folder, is_source=is_source)
+        return set(dirs)
 
     def _scan_target_dirs(self, transaction) -> set:
         result = self._scan_all_dirs(self.target)
@@ -835,43 +1003,65 @@ class MCRU:
         omit_globs = self.mapping.get("omit_globs", [])
         target_protect_globs = self.mapping.get("target_protect_globs", [])
 
+        # Validate every target_roots value up front so unsafe roots are always
+        # rejected even when no source category maps to them or the source is empty.
+        validated_target_roots: dict[str, str] = {}
+        for category_name, raw_root in target_roots.items():
+            validated_target_roots[category_name] = _validate_relative_target_path(
+                raw_root, self.target, f"target_roots[{category_name!r}]"
+            )
+
         source_to_target = {}
+        seen_target_keys: dict[str, tuple[str, str]] = {}
         category_source_counts: dict[str, int] = {}
 
         for source_category, target_category in category_map.items():
             self._check_cancel()
             category_source_counts.setdefault(source_category, 0)
             source_dirs = self._resolve_source_dirs(source_category, source_roots)
-            target_root = target_roots.get(target_category)
-            if target_root is None:
+            if target_category not in validated_target_roots:
                 raise ValueError(
                     f"Mapping target category '{target_category}' has no target root."
                 )
+            target_root = validated_target_roots[target_category]
 
             for source_dir in source_dirs:
-                for source_file in source_dir.rglob("*"):
+                source_dir_rel = source_dir.relative_to(self.source)
+                if _has_git_part(source_dir_rel):
+                    continue
+                files, _ = _strict_walk(source_dir, is_source=True)
+                for source_file, _ in files:
                     self._check_cancel()
-                    if not source_file.is_file():
-                        continue
 
                     source_rel_to_root = source_file.relative_to(self.source)
+                    if _has_git_part(source_rel_to_root):
+                        continue
                     if self._is_omitted(source_rel_to_root, omit_globs):
                         continue
 
                     relative_inside_category = source_file.relative_to(source_dir)
-                    target_rel = (Path(target_root) / relative_inside_category).as_posix()
+                    target_rel = (
+                        (Path(target_root) / relative_inside_category).as_posix()
+                        if target_root
+                        else relative_inside_category.as_posix()
+                    )
+                    if _has_git_part(target_rel):
+                        continue
+                    _validate_relative_target_path(target_rel, self.target, "destination path")
                     if self._matches_globs(Path(target_rel), target_protect_globs):
                         continue
 
                     source_rel = source_rel_to_root.as_posix()
 
-                    existing = source_to_target.get(target_rel)
-                    if existing and existing != source_rel:
+                    target_key = _path_key(target_rel)
+                    existing = seen_target_keys.get(target_key)
+                    if existing and existing[1] != source_rel:
                         raise ValueError(
                             f"Mapped target path conflict: '{target_rel}' from both "
-                            f"'{existing}' and '{source_rel}'."
+                            f"'{existing[1]}' and '{source_rel}'."
                         )
 
+                    seen_target_keys[target_key] = (target_rel, source_rel)
                     source_to_target[target_rel] = source_rel
                     category_source_counts[source_category] += 1
 
@@ -919,9 +1109,15 @@ class MCRU:
         result = []
         seen = set()
         for pattern in patterns:
-            for path in self.source.glob(pattern):
+            try:
+                matches = list(self.source.glob(pattern))
+            except OSError as err:
+                raise SyncBlocked("unreadable_source", f"Could not read source folder: {err}") from err
+            for path in matches:
+                if _has_git_part(path.relative_to(self.source)):
+                    continue
                 if path.is_dir():
-                    normalized = str(path.resolve())
+                    normalized = _path_key(str(path.resolve()))
                     if normalized not in seen:
                         seen.add(normalized)
                         result.append(path)
@@ -934,18 +1130,24 @@ class MCRU:
         if not patterns:
             return False
 
-        rel = rel_path.as_posix()
-        parts = rel_path.parts
+        rel = _path_key(rel_path.as_posix())
+        parts = [_path_key(part) for part in rel_path.parts]
         for pattern in patterns:
-            if fnmatch.fnmatch(rel, pattern):
+            pat = _path_key(pattern)
+            if fnmatch.fnmatchcase(rel, pat):
                 return True
-            if any(fnmatch.fnmatch(part, pattern) for part in parts):
+            if any(fnmatch.fnmatchcase(part, pat) for part in parts):
                 return True
         return False
 
     def _hash_file(self, path: Path) -> str:
-        """Hash a file's content, applying any configured parsers first."""
+        """Hash a file's content, normalizing CRLF to LF for text files before parsers."""
         content = path.read_bytes()
+
+        # Normalize CRLF -> LF for text files (no NUL byte) before parsers.
+        # Copied bytes are never modified; lone '\r' is left alone.
+        if b"\x00" not in content:
+            content = content.replace(b"\r\n", b"\n")
 
         # Apply parsers (they operate on bytes or decoded text)
         for parser_name in self.parsers:

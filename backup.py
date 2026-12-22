@@ -24,12 +24,27 @@ Backup metadata (backups.json) schema:
 """
 
 import json
+import os
 import zipfile
 import shutil
 import logging
 from pathlib import Path
 from datetime import datetime
 from dataclasses import dataclass, asdict
+
+
+def _is_git_name(name: str) -> bool:
+    """Return True if a path component is '.git' (case-insensitive on Windows)."""
+    return (name.lower() if os.name == "nt" else name) == ".git"
+
+
+def _has_git_part(rel_path: str | Path) -> bool:
+    """Return True if any component of rel_path is '.git' (case-insensitive on Windows)."""
+    if isinstance(rel_path, Path):
+        parts = rel_path.parts
+    else:
+        parts = rel_path.replace("\\", "/").split("/")
+    return any(_is_git_name(part) for part in parts if part)
 
 
 logger = logging.getLogger(__name__)
@@ -121,10 +136,15 @@ class BackupManager:
         backup_path = BACKUPS_DIR / filename
 
         try:
-            # Create zip file
+            # Create zip file (never include .git files or folders at any depth)
             with zipfile.ZipFile(backup_path, "w", zipfile.ZIP_DEFLATED) as zf:
-                for file_path in target.rglob("*"):
-                    if file_path.is_file():
+                for dirpath, dirnames, filenames in os.walk(target):
+                    dirnames[:] = [d for d in dirnames if not _is_git_name(d)]
+                    current = Path(dirpath)
+                    for fname in filenames:
+                        if _is_git_name(fname):
+                            continue
+                        file_path = current / fname
                         arcname = file_path.relative_to(target)
                         zf.write(file_path, arcname)
 
@@ -241,7 +261,10 @@ class BackupManager:
 
         try:
             with zipfile.ZipFile(backup_file, "r") as zf:
-                zf.extractall(restore_path)
+                for info in zf.infolist():
+                    if _has_git_part(info.filename):
+                        continue
+                    zf.extract(info, restore_path)
             logger.info(f"Backup restored: {backup_id} to {restore_path}")
             return True
         except zipfile.BadZipFile as e:
