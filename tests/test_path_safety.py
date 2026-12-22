@@ -528,6 +528,43 @@ def test_is_dir_link_or_junction_fallback_without_os_path_isjunction(tmp_path, m
             os.rmdir(junction)
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="NTFS directory junctions are Windows-only")
+def test_empty_source_dir_through_target_junction_is_blocked_and_inside_junction_not_drift(tmp_path):
+    """R2-F1: empty source dirs matching an escaping target junction raise unsafe_target_root;
+    an in-target junction does not report endless dirs_added drift."""
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    src = tmp_path / "src_empty_j"
+    tgt = tmp_path / "tgt_empty_j"
+    (src / "sub" / "empty_child").mkdir(parents=True)
+    tgt.mkdir()
+    junction = tgt / "sub"
+    _make_junction(junction, outside)
+    try:
+        for dry_run in (True, False):
+            with pytest.raises(SyncBlocked) as exc_info:
+                MCRU({"source": str(src), "target": str(tgt), "parsers": []}, dry_run=dry_run).run()
+            assert exc_info.value.code == "unsafe_target_root"
+        assert not (outside / "empty_child").exists()
+    finally:
+        if junction.exists():
+            os.rmdir(junction)
+
+    # Junction resolving inside target must not report endless dirs_added drift
+    src_in = tmp_path / "src_in_j"
+    tgt_in = tmp_path / "tgt_in_j"
+    (src_in / "link_dir").mkdir(parents=True)
+    (tgt_in / "real_dir").mkdir(parents=True)
+    junction_in = tgt_in / "link_dir"
+    _make_junction(junction_in, tgt_in / "real_dir")
+    try:
+        res = MCRU({"source": str(src_in), "target": str(tgt_in), "parsers": []}, dry_run=True).run()
+        assert res["dirs_added"] == []
+    finally:
+        if junction_in.exists():
+            os.rmdir(junction_in)
+
+
 
 # ──────────────────────────────────────────────
 # 6. Line endings (D2)

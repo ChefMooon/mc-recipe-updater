@@ -159,6 +159,7 @@ See [profiles.md](profiles.md) for a full guide including profile schema, report
 | `mcru profile sort` | Sort profiles in profiles.json by name or date |
 | `mcru profile remove <name>` | Delete a profile |
 | `mcru profile update <name> <source> <target>` | Overwrite a saved profile |
+| `mcru profile set <name> [options]` | Update individual profile fields (including `--protect`/`--unprotect`) |
 
 ### `mcru profile add` — Save a new profile
 

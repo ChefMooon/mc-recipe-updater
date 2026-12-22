@@ -775,7 +775,14 @@ class MCRU:
         source_dir_by_key = {_path_key(d): d for d in source_dirs}
         target_dir_by_key = {_path_key(d): d for d in target_dirs}
 
-        dirs_to_add = [d for key, d in sorted(source_dir_by_key.items()) if key not in target_dir_by_key]
+        dirs_to_add = []
+        for key, d in sorted(source_dir_by_key.items()):
+            if key in target_dir_by_key:
+                continue
+            _validate_relative_target_path(d, self.target, "destination directory")
+            if (self.target / d).exists():
+                continue
+            dirs_to_add.append(d)
         to_remove_keys = {_path_key(p) for p in to_remove}
         dirs_to_remove = []
         for key, rel_dir in sorted(target_dir_by_key.items(), reverse=True):
