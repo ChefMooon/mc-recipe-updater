@@ -161,6 +161,7 @@ The status bar provides immediate success/error feedback. The main Suites screen
 - File count: current/total
 - Percentage complete (if calculable)
 - **Cancellation:** Escape requests cooperative cancellation and leaves the screen running until the worker completes. Ctrl+C requests cancellation and closes the TUI promptly without joining the worker on the UI thread. The non-daemon profile worker may remain alive until its current filesystem operation returns and it observes cancellation.
+- **Safety guard & backups:** Backups run inside `before_write` on the worker thread only after the plan passes the safety guard. On a blocked live single-profile run, the **Run blocked** modal asks for the approved count (reruns with approval if `>=` planned count; otherwise cancels cleanly). On a blocked dry run or suite member, the outcome is shown as `blocked` / skipped with its reason. Suite target clashes (`target_clash`) skip overlapping members, and `--source`/`--target` overrides on a multi-profile suite are refused (`suite_override`). Suite backup rotation runs only when at least one member succeeded and protects all backup IDs created in that run.
 
 **On completion:**
 - Result summary:

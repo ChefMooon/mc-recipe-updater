@@ -2,7 +2,7 @@
 
 Full flag and option reference for every `mcru` command.
 
-Redirected output uses Unicode escape sequences for characters the output stream cannot encode; interactive console output is unchanged.
+When stdout or stderr cannot encode a character (including pipes, files, and `NUL` on Windows), mcru writes Unicode escape sequences instead of crashing.
 
 ---
 
@@ -56,20 +56,51 @@ Accepts a **profile name** or a **suite name** — profile lookup happens first,
 | `--target <path>` | Override target folder for this run only |
 | `--mapping <preset>` | Override mapping preset for this run only |
 | `--target-changelog` | Prepend a Markdown entry to `CHANGELOG.md` in the target folder (live runs only) |
+| `--allow-removals <N>` | Approve up to `N` planned file removals when blocked by the safety guard (`run` single profile only; usage error exit `2` on suites) |
+| `--allow-adds <N>` | Approve up to `N` planned file additions when blocked by the safety guard (`run` single profile only; usage error exit `2` on suites) |
+| `--check` | Exit `3` if a dry run detects drift (requires `--dry-run`; otherwise exit `2`) |
+| `--json` | Output exactly one JSON object (schema v1) on stdout; send all other messages to stderr |
 
-`--source`, `--target`, and `--mapping` apply to every profile when running a suite. Saved profile definitions are never modified.
+`--source` and `--target` are refused on a suite with more than one profile (`suite_override`, exit `4`). `--mapping` applies to every profile when running a suite. Saved profile definitions are never modified.
 
 `--target-changelog` can also be set permanently per-profile with `profile add --target-changelog`; the CLI flag overrides the profile setting.
 
-For profile and suite runs, the source must be an existing directory and the target must already exist as a directory. The resolved source and target roots must not be identical or overlap (one inside the other). A suite skips profiles whose target does not exist.
+For profile and suite runs, the source must be an existing directory and the target must already exist as a directory. The resolved source and target roots must not be identical or overlap (one inside the other). A suite skips profiles whose target does not exist or whose target equals/nests inside another member's target (`target_clash`).
 
-For suite runs, every skipped profile is listed with its reason in the terminal
-summary and saved report. Attempted sync failures are reported separately from
-skipped profiles. Outcomes are `success` when all members run successfully,
-`partial` when a member is skipped or the run is incomplete, and `failed` when
-no member runs or the sync results indicate failure without retained changes.
-`partial` and `failed` suite runs exit with status `1`; successful runs exit
-with status `0`. Empty suites are failed as well.
+A failed backup stops the CLI run with exit `1` (nothing written; remaining suite members are skipped) unless `--no-backup` is passed. There is no prompt to continue without a backup.
+
+For suite runs, every skipped profile (including blocked live members) is listed with its reason in the terminal summary and saved report. Attempted sync failures are reported separately from skipped profiles. Outcomes are `success` when all members run cleanly, `blocked` on a dry run with a blocked member and no higher-precedence failure, `partial` when a member is skipped or the run is incomplete, and `failed` when no member runs or the sync results indicate failure without retained changes. Empty suites fail with exit `1`.
+
+### Exit codes
+
+| Code | Meaning |
+|------|---------|
+| `0` | In sync or applied; dry run without `--check` |
+| `1` | Failed or partial, including skipped suite members, missing folders, and failed backup |
+| `2` | Bad command or config: unknown option, missing profile/suite/preset/backup, corrupt config (`profiles.json` or `suites.json`), `--check` without `--dry-run`, `--allow-*` on a suite, `backup delete` without `--yes` |
+| `3` | Drift found (`--dry-run --check`; protected files do not count as drift) |
+| `4` | Blocked by guard (single run or `quick`, `suite_override`, or blocked dry run with `--check`) |
+| `5` | Rollback incomplete |
+
+Suite precedence: `5`, `1`, `4`, `3`, `0`. A blocked live suite member counts as skipped (exit `1`); exit `4` is returned only for a blocked dry run with `--check`, a `suite_override` refusal, or a blocked single `run` / `quick`.
+
+### `--json` output (schema v1)
+
+With `--json` on `mcru run` or `mcru quick`, stdout holds exactly one JSON object (including on usage errors, corrupt config, missing target, failed backup, `suite_override`, and unexpected exceptions). All other messages go to stderr. Non-ASCII paths are encoded with `ensure_ascii=True` so piped stdout round-trips losslessly.
+
+- Top level: `schema_version` (`1`), `command` (`"run"` | `"quick"`), `name` (profile/suite name or `null` for `quick`), `dry_run`, `outcome` (`"in_sync"` | `"drift"` | `"applied"` | `"partial"` | `"failed"` | `"blocked"`), `exit_code` (always matches process exit code), `error` (`{"code", "message"}` or `null`), `counts` (sum of members), `members[]`.
+- Member: `name`, `source`, `target`, `mapping`, `outcome` (may also be `"skipped"`), `reason` (`{"code", "message"}` or `null`), `categories` (`[{"name", "source_files", "target_files"}]`), `counts`, `added`, `updated`, `removed`, `dirs_added`, `dirs_removed`, `protected`, `errors`, `backup_id`, `rollback` (`{"complete", "recovery_path"}`).
+- `counts`: `added`, `updated`, `removed`, `unchanged`, `protected`, `dirs_added`, `dirs_removed`, `errors`.
+
+### Agent recipe
+
+Never run `mcru quick` against a repository root:
+
+```bash
+mcru run myproject --dry-run --check --json
+mcru run myproject --json
+mcru run myproject --allow-removals 12 --json   # only after confirming planned count
+```
 
 See [target-changelog.md](target-changelog.md) for a full guide including entry format, suite behaviour, and tips.
 
@@ -96,15 +127,19 @@ mcru quick <source> <target> [options]
 | `--no-backup` | Skip backup on this run even if globally enabled |
 | `-p, --parser <name>` | Parser (repeatable) |
 | `--mapping <preset>` | Mapping preset name |
+| `--allow-removals <N>` | Approve up to `N` planned file removals when blocked by the safety guard |
+| `--allow-adds <N>` | Approve up to `N` planned file additions when blocked by the safety guard |
+| `--check` | Exit `3` if a dry run detects drift (requires `--dry-run`; otherwise exit `2`) |
+| `--json` | Output exactly one JSON object (schema v1) on stdout; send all other messages to stderr |
 
 ```bash
-mcru quick ./src ./dist --dry-run
+mcru quick ./src ./dist --dry-run --check --json
 mcru quick ./my-mod ./target-pack --mapping mc-arch
 ```
 
-Quick runs do not save a report file.
+Quick runs do not save a report file. Backups are saved under the profile name `quick` when enabled (following `backup.enabled`, `--backup`, and `--no-backup`).
 
-The source must be an existing directory. An existing target must be a directory, but `quick` can create a target that does not yet exist. The resolved source and target roots must not be identical or overlap (one inside the other).
+The source and target must both be existing directories (a missing target exits `1` and creates nothing). The resolved source and target roots must not be identical or overlap (one inside the other). Do not run `mcru quick` against a repository root.
 
 ---
 
@@ -624,10 +659,11 @@ mcru backup delete <id> [options]
 | Flag | Description |
 |------|-------------|
 | `-f, --force` | Delete even if pinned |
+| `-y, --yes` | Required confirmation flag (exits `2` without prompting if omitted) |
 
 ```bash
-mcru backup delete backup_recipes_20250307_143022
-mcru backup delete backup_recipes_20250307_143022 --force
+mcru backup delete backup_recipes_20250307_143022 --yes
+mcru backup delete backup_recipes_20250307_143022 --force --yes
 ```
 
 If the backup is pinned and `--force` is not set:

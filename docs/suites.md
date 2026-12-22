@@ -139,9 +139,10 @@ mcru run all-mods --no-report  # skip saving the report file
 
 ### One-off overrides
 
-The `--source`, `--target`, and `--mapping` flags on `mcru run` apply to
-**every profile** in the suite for that run only. The saved profile definitions
-are not modified.
+`--source` and `--target` are refused on a suite with more than one profile
+(`suite_override`, exit `4`). `--mapping` applies to **every profile** in the
+suite for that run only. `--allow-removals` and `--allow-adds` are rejected on
+suites (usage error, exit `2`). Saved profile definitions are not modified.
 
 ```bash
 # Run the suite but override the mapping for every profile
@@ -150,21 +151,31 @@ mcru run all-mods --mapping mc-arch-recipes-split
 
 ### Error handling
 
-Members that cannot run are **skipped with a reason**. This includes missing
-profiles, invalid sync paths, missing target folders, mapping lookup errors,
-and a decision to abort after backup creation fails. The remaining profiles
-continue. Skipped names and reasons appear in the terminal summary and saved
-suite report. A sync that starts but raises an error is reported separately as
-a failed profile, not as a skipped member.
+Before running any member, mcru resolves every member's final target. Members
+whose targets are equal or nested (case-insensitive on Windows) are all blocked
+with `target_clash` and skipped; non-overlapping members still run.
 
-The report outcome is `success` when every member runs successfully, `partial`
-when at least one member runs but the suite is incomplete or has a partial sync
+Members that cannot run are **skipped with a reason**. This includes target
+clashes, missing profiles, invalid sync paths, missing target folders, mapping
+lookup errors, blocked live members (`SyncBlocked`), and remaining members
+after a backup failure. A failed backup stops the run immediately (exit `1`, no
+prompt to continue without a backup) unless `--no-backup` is passed. Backup
+rotation runs once after the suite finishes only if at least one member
+succeeded, and protects every backup ID created in that run. A sync that starts
+but raises an error is reported separately as a failed profile, not as a
+skipped member.
+
+The report outcome is `success` when every member runs cleanly, `blocked` for a
+dry run with a blocked member and no higher-precedence failure, `partial` when
+at least one member runs but the suite is incomplete or has a partial sync
 result, and `failed` when no member runs or the run results indicate failure
 without retained changes. A suite with no configured profiles is also failed.
 
-Any `partial` or `failed` suite run exits with status `1`; only `success` exits
-with status `0`. This lets scripts distinguish a complete suite run from one
-that skipped or failed a member.
+Suite exit-code precedence is `5` (rollback incomplete), `1` (skipped/failed/
+partial/backup failure), `4` (blocked dry run with `--check`, or
+`suite_override`), `3` (drift on `--dry-run --check`), `0` (in sync, applied,
+or dry run without `--check`). A blocked live suite member counts as skipped
+(exit `1`).
 
 ---
 

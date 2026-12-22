@@ -15,7 +15,7 @@ Available in two modes:
 
 ---
 
-When CLI output is redirected, characters unsupported by the output encoding are written as Unicode escape sequences. Interactive console output is unchanged.
+When stdout or stderr cannot encode a character (including pipes, files, and `NUL` on Windows), mcru writes Unicode escape sequences instead of crashing.
 
 ## Install
 
@@ -113,19 +113,62 @@ To add a custom parser, see the [architecture reference](docs/ARCHITECTURE.md#re
 
 ---
 
+## Sync Safety Guard & Agent Usage
+
+Before writing any file (and before creating a backup), `MCRU` builds the full plan and checks it against safety rules:
+
+- **`empty_source`**: 0 source files while the target has removable files.
+- **`empty_category`** (mapping mode): a mapped category has 0 source files while its target root has removable files.
+- **`mass_removal`**: `>= 10` removals and `> 50%` of removable target files.
+- **`mass_add`**: `>= 100` adds, target has `> 0` files, and adds exceed the target file count.
+- **`approval_exceeded`**: `--allow-removals N` or `--allow-adds N` was passed and the planned count exceeds `N`.
+- Non-approvable refusals: `unsafe_target_root` (a mapping root or destination escapes the target), `unreadable_source` (a source folder could not be read), `target_clash` (suite members have equal or nested targets), and `suite_override` (`--source` / `--target` on a suite with more than one profile).
+
+Protected files (`CHANGELOG.md`, mapping `target_protect_globs`, and profile `protected_files` via `mcru profile set <name> --protect <path>`) are never removed or overwritten and do not count as removals or drift. `.git` (file or folder, any depth, case-insensitive on Windows) is never scanned, copied, deleted, backed up, or restored. Text comparisons ignore CRLF/LF differences (files with no NUL byte) before parsers; copied bytes are unchanged.
+
+### Exit codes
+
+| Code | Meaning |
+|------|---------|
+| `0` | In sync or applied; dry run without `--check` |
+| `1` | Failed or partial (including skipped suite members, missing folders, failed backup) |
+| `2` | Bad command or config (unknown option, missing profile/suite/preset/backup, corrupt config, `--check` without `--dry-run`, `--allow-*` on a suite, `backup delete` without `--yes`) |
+| `3` | Drift found (`--dry-run --check`) |
+| `4` | Blocked by guard (single run or `quick`, `suite_override`, or blocked dry run with `--check`) |
+| `5` | Rollback incomplete |
+
+Suite precedence: `5`, `1`, `4`, `3`, `0`. A blocked live suite member is skipped with its reason (exit `1`).
+
+### Agent recipe
+
+Never run `mcru quick` against a repository root. Always preview with `--dry-run --check --json`, inspect counts and block reasons, then apply (with `--allow-removals N` / `--allow-adds N` only after confirming the planned counts):
+
+```bash
+mcru run myproject --dry-run --check --json
+# Exit 0 = in sync, 3 = drift, 4 = blocked (read error/members[].reason and counts)
+mcru run myproject --json
+# Or, when explicitly approving a blocked count:
+mcru run myproject --allow-removals 12 --json
+```
+
+See [docs/commands.md](docs/commands.md) for the full `--json` schema and flag reference.
+
+---
+
 ## Backups
 
-Before each sync run (including `mcru quick`), mcru snapshots the entire target folder as a `.zip` file in `~/.mcru/backups/` when backups are enabled. After a successful run, automatic rotation keeps up to 10 **unpinned** backups by default; pinned backups are excluded from this limit.
+Before each live sync run (including `mcru quick`, under the profile name `quick`), mcru snapshots the target folder as a `.zip` file in `~/.mcru/backups/` when backups are enabled (excluding `.git`). A failed backup stops the run (exit `1`, nothing written; remaining suite members are skipped) unless `--no-backup` is passed. After a run where at least one member succeeded, automatic rotation keeps up to `backup.max_backups` (default `10`) **unpinned** backups while protecting every backup created by that run; pinned backups are excluded from this limit.
 
 - **Pin a backup** to prevent auto-deletion: `mcru backup pin <id>`
-- **Restore a backup**: `mcru backup restore <id>`
+- **Restore a backup**: `mcru backup restore <id>` (overlays archived files; does not delete files added after the backup)
+- **Delete a backup**: `mcru backup delete <id> --yes`
 - **List all backups**: `mcru backup list`
 - **Disable backups globally**: `mcru config set backup.enabled false`
 - **Override per-run**:
   - `mcru run myprofile --no-backup` — skip backup on this run
   - `mcru run myprofile --backup` — force backup even if globally disabled
 
-Backups are never created in `--dry-run` mode. See [docs/backups.md](docs/backups.md) for full reference, including rotation logic, restore workflow, and troubleshooting.
+Backups are never created in `--dry-run` mode or when a run is blocked. See [docs/backups.md](docs/backups.md) for full reference, including rotation logic, restore workflow, and troubleshooting.
 
 ---
 

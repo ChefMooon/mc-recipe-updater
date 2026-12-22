@@ -19,7 +19,7 @@ Done when: The review identifies and prioritizes findings across the project, an
 
 ## Not now
 
-Profile configuration shortcuts and removal confirmation changes remain deferred until the owner prioritizes them.
+Profile configuration shortcuts remain deferred until the owner prioritizes them. Removal confirmation changes were delivered as the sync safety guard (owner lifted the deferral 2026-12-21).
 
 ## Change triggers
 

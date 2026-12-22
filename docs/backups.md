@@ -143,11 +143,14 @@ mcru config get backup  # Show the entire backup config block
 
 ### How It Works
 
-1. After a successful sync run completes, `rotate_backups(max_backups)` is called automatically.
-2. Count all non-pinned backups in backups.json.
-3. If count > `max_backups`, sort non-pinned backups by `created_at` (oldest first).
-4. Delete the oldest non-pinned backups until count ≤ `max_backups`.
-5. Update backups.json.
+1. After a sync run where **at least one member succeeded**, `rotate_backups(max_backups, protect_ids=...)` is called once.
+2. Backups created during that run are always protected by `protect_ids` (even if a suite creates more than `max_backups` backups in a single run).
+3. Count all non-pinned backups in `backups.json`.
+4. If count > `max_backups`, sort non-pinned backups by `created_at` (oldest first), skipping IDs in `protect_ids`.
+5. Delete the oldest eligible non-pinned backups until count ≤ `max_backups`.
+6. Update `backups.json`.
+
+Backup IDs are unique even when multiple backups are created within the same second. Backups exclude `.git` files and folders at any depth (case-insensitive on Windows).
 
 ### Examples
 
@@ -269,22 +272,23 @@ mcru backup restore backup_recipes_20250307_143022 --yes
 3. Extracts the zip to the target path, overwriting files with matching paths. Files in the target that are absent from the archive are left in place; manual restore is an overlay, not an exact rollback.
 4. Prints success message with file count.
 
-### `mcru backup delete <id> [--force]`
+### `mcru backup delete <id> [--force] [--yes]`
 
 Delete a backup.
 
 **Options:**
 - `--force`, `-f`: Delete even if the backup is pinned.
+- `--yes`, `-y`: Required confirmation flag (no interactive prompt; exits `2` without it).
 
 **Usage:**
 ```bash
-mcru backup delete backup_recipes_20250307_143022
-mcru backup delete backup_recipes_20250307_143022 --force
+mcru backup delete backup_recipes_20250307_143022 --yes
+mcru backup delete backup_recipes_20250307_143022 --force --yes
 ```
 
 **Behavior:**
-1. If backup is pinned and `--force` is not set, prints an error and refuses deletion.
-2. Prompts for confirmation.
+1. If backup is pinned and `--force` is not set, prints an error and exits `2`.
+2. If `--yes` is not passed, prints an error and exits `2` without prompting.
 3. Deletes the zip file and removes metadata from backups.json.
 
 ### `mcru backup pin <id> [--note "text"]`
@@ -390,19 +394,11 @@ mcru backup restore backup_recipes_20250307_143022 --target /tmp/backup_inspect
 
 ### Target Does Not Exist at Backup Time
 
-**Behavior:** Backup creation is skipped silently, a warning is logged, and the sync run continues.
+**Behavior:** `mcru run` and `mcru quick` refuse missing target folders before creating a backup (exit `1`). Inside `BackupManager.create_backup()`, a nonexistent target returns `None`.
 
-**Why:** The sync only needs the target folder to exist after being created during config, not at backup time if the user is testing with a temporary target path.
+### Backup Creation Fails (Disk Space, Permission, or Unreadable Folder)
 
-### Not Enough Disk Space to Create Backup
-
-**Behavior:** An `OSError` is raised. mcru prints an error message and asks if you want to continue without a backup (with a `--yes` flag to suppress the prompt).
-
-**Example:**
-```
-❌  Backup failed: No space left on device
-Continue without backup? [Y/n]:
-```
+**Behavior:** Backup walks are strict (an unreadable folder fails the backup). Any backup creation error removes any partial `.zip` file, prints an error, writes nothing to the target, and **stops the CLI run with exit `1`** (for a suite, remaining members are listed as skipped). There is no prompt to continue without a backup; pass `--no-backup` to explicitly skip backups.
 
 ### Corrupted Zip on Restore
 

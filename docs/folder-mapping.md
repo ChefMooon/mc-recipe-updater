@@ -98,3 +98,11 @@ Examples:
 - `"fabric"`
 - `"recipes/fabric/**"`
 - `"**/legacy/**"`
+
+## Safety rules
+
+- Every `target_roots` value must be relative and resolve inside the target folder (`..`, absolute, drive-relative, and rooted paths are refused with `unsafe_target_root`, never approvable, including in dry runs).
+- A mapped category with 0 source files whose target root holds removable files triggers `empty_category`.
+- On Windows, paths, directories, protected files, `CHANGELOG.md`, and protect globs are compared without case; updates keep the target's existing casing, and case-only source collisions raise an error.
+- `.git` (file or folder, any depth, case-insensitive on Windows) is never scanned, copied, removed, backed up, or restored.
+- Text comparisons (files with no NUL byte) normalize CRLF to LF before parsers; copied bytes are unchanged and lone `\r` is left alone.

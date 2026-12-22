@@ -4,6 +4,71 @@ A running log of bugs that were diagnosed and fixed. Kept for future reference a
 
 ---
 
+## [2026-12-22] Destructive sync, path escape, suite clash, and backup failure gaps
+
+### Symptom
+
+Several workflows could silently remove or overwrite unintended files or hide failures:
+
+- An empty or unreadable source, empty mapped category, mass removal, or mass add wrote straight to the target with no guardrail.
+- Mapping `target_roots` containing `..` or absolute/rooted paths were not rejected before planning writes.
+- `.git` entries could be scanned, modified, or backed up; Windows case differences caused spurious changes; CRLF-only text differences appeared as drift.
+- Suite members sharing equal or nested targets could overwrite each other; `--source`/`--target` overrides on a multi-profile suite could point all members at the same folder.
+- Failed backups could prompt to continue without a backup; suite rotation could delete backups created earlier in the same run; `quick` accepted a missing target; invalid configs and missing items exited `0`.
+
+### Root Cause
+
+`MCRU.run()` previously combined scanning and writing without a plan/guard gate, used permissive walks and case-sensitive comparisons, and did not protect user-configured paths or `.git`. `cli.py` lacked unified exit codes, backup abort handling, suite target-clash detection, and structured `--json` output.
+
+### Fix
+
+- Added a plan/check/write pipeline with `before_write` callback and `SyncBlocked` in `syncer.py`, blocking `empty_source`, `empty_category`, `mass_removal`, `mass_add`, `approval_exceeded`, `unsafe_target_root`, and `unreadable_source`.
+- Added profile `protected_files` (`config.py`, `cli.py`) rebased across matching saved profiles, case-insensitive Windows comparisons, `.git` exclusion, and CRLF-to-LF comparison normalization for text files without NUL bytes.
+- Added suite target-clash blocking (`target_clash`), multi-profile override refusal (`suite_override`), stop-on-backup-failure without prompting, strict backup walks, unique backup IDs, and rotation protecting all backup IDs created in a run (only when at least one member succeeded).
+- Added exit codes `0`–`5`, `--check` on `run`/`quick`, `quick` missing-target refusal (exit `1`), `backup delete --yes`, `_load_config_manager()` recovery-error exit `2`, and `--json` schema v1 output in `reporter.py` and `cli.py`.
+- Added the TUI `RunBlockedModal` approval flow and suite blocked/rotation fixes in `tui/screens/run_profile.py`.
+
+### Files Changed
+
+- `syncer.py`, `config.py`, `backup.py`, `reporter.py`, `cli.py`, `tui/utils.py`, `tui/screens/run_profile.py`
+
+---
+
+## [2026-12-22] Windows `NUL` redirection crashed with `UnicodeEncodeError`
+
+### Symptom
+
+Redirecting CLI output to `NUL` on Windows (for example `mcru suite show X > NUL` or `mcru run X > NUL`) raised `UnicodeEncodeError` on legacy code pages such as CP1252.
+
+### Root Cause
+
+The earlier fix in `cli.main()` only reconfigured `sys.stdout` and `sys.stderr` with `errors="backslashreplace"` when `not stream.isatty()`. On Windows, `NUL` reports `isatty() == True`, so it remained strict CP1252.
+
+### Fix
+
+Removed the `not stream.isatty()` guard in `cli.main()` so every stream supporting `reconfigure` uses `errors="backslashreplace"`.
+
+**Before:**
+
+```python
+if hasattr(stream, "reconfigure") and not stream.isatty():
+    stream.reconfigure(errors="backslashreplace")
+```
+
+**After:**
+
+```python
+if hasattr(stream, "reconfigure"):
+    stream.reconfigure(errors="backslashreplace")
+```
+
+### Files Changed
+
+- `cli.py` — `main()`
+- `tests/test_cli_output.py` — updated interactive expectation and added CP1252 pipe and Windows `NUL` subprocess tests
+
+---
+
 ## [2026-12-02] Redirected Windows CLI output failed on Unicode
 
 Redirected output on a legacy Windows code page raised UnicodeEncodeError for decorative symbols. The CLI entry point now uses backslash escapes for characters that redirected stdout or stderr cannot encode, without changing the stream encoding or interactive console behavior. Affected: `cli.main` and the `mcru` entry point in `setup.py`.

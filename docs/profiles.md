@@ -57,6 +57,7 @@ Profiles are stored in `~/.mcru/profiles.json`:
 - `parsers` — list of content parser names applied before hashing (may be empty).
 - `mapping` — mapping preset name, or `null` if none.
 - `tags` — optional list of tags for organizing profiles (stored as lowercase; omitted if empty).
+- `protected_files` — optional list of target-relative paths (forward slashes; no absolute paths or `..`) protected from removal and overwrite across any run whose final target equals, contains, or is inside this profile's resolved target (rebased automatically). Managed with `mcru profile set <name> --protect <path>` and `--unprotect <path>` (repeatable); preserved by `profile update`.
 - `created_at` — set automatically; preserved across `profile update`.
 
 ---

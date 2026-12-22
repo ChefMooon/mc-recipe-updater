@@ -370,23 +370,21 @@ flowchart TD
     end
 
     subgraph FS["MCRU(config, dry_run)"]
-        FS1["_scan(source) + _scan(target)"]
-        FS2["_hash_file() via registry parsers"]
-        FS3{"Mapping\nmode?"}
-        FS4["_build_source_target_map()"]
-        FS5["Compute: to_add / to_update\n/ to_remove / unchanged"]
-        FS6["Apply file operations\n(copy / unlink)"]
-        FS7(["dry_run — skip writes"])
+        FS1["Build plan\n(_scan strict, .git excluded,\nCRLF/LF normalized, parsers)"]
+        FS2["Safety guard\n(empty_source, empty_category,\nmass_removal, mass_add,\napproval_exceeded, unsafe_target_root,\nunreadable_source)"]
+        FS3["before_write() callback\n(creates backup only if live & unblocked)"]
+        FS4["Write checked plan\n(no rescan; protected files untouched)"]
+        FS5(["dry_run — return full plan + blocked"])
 
-        FS1 --> FS2 --> FS3
-        FS3 -- yes --> FS4 --> FS5
-        FS3 -- no --> FS5
-        FS5 --> FS6
-        FS6 -. dry_run=True .-> FS7
+        FS1 --> FS2
+        FS2 -- "blocked (live)" --> ERR(["raise SyncBlocked"])
+        FS2 -- "blocked (dry)" --> FS5
+        FS2 -- "ok (live)" --> FS3 --> FS4
+        FS2 -- "ok (dry)" --> FS5
     end
 
-    subgraph RP["Reporter / SuiteReporter"]
-        RP1["print_summary()\n→ terminal (colour-coded)"]
+    subgraph RP["Reporter / SuiteReporter + JSON helpers"]
+        RP1["print_summary() or emit_json() (schema v1)"]
         RP2["save_report()\n→ ~/.mcru/reports/&lt;name&gt;_TIMESTAMP.txt"]
     end
 
