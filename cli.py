@@ -24,6 +24,7 @@ Usage:
     mcru reports prune                    # Delete old reports by count, age, or all
 """
 
+import contextlib
 import json
 import os
 import click
@@ -31,6 +32,14 @@ import subprocess
 import sys
 import shutil
 from pathlib import Path
+from reporter import (
+    build_envelope,
+    build_failed_member,
+    build_member,
+    build_skipped_member,
+    emit_json,
+    suite_json_outcome,
+)
 from config import (
     ConfigManager,
     ReportManager,
@@ -63,11 +72,98 @@ class _BackupAborted(Exception):
     """Internal signal when backup creation fails and stops the run."""
 
 
-def _load_config_manager() -> ConfigManager:
+_JSON_VALUE_FLAGS = frozenset({
+    "--source",
+    "--target",
+    "--mapping",
+    "--allow-removals",
+    "--allow-adds",
+    "--parser",
+    "-p",
+})
+
+_json_emitted_in_run = False
+
+
+def _detect_json_invocation(argv: list[str]) -> tuple[bool, str | None, str | None, bool]:
+    """Return (json_mode, command, target_name, dry_run) for a raw CLI argv list."""
+    json_mode = False
+    command = None
+    target_name = None
+    dry_run = False
+    skip_next = False
+    for token in argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if token == "--":
+            break
+        if token == "--json":
+            json_mode = True
+        elif token == "--dry-run":
+            dry_run = True
+        elif token in _JSON_VALUE_FLAGS:
+            skip_next = True
+        elif token.startswith("-"):
+            continue
+        elif command is None:
+            command = token
+        elif command == "run" and target_name is None:
+            target_name = token
+    if command not in ("run", "quick"):
+        return False, command, None, dry_run
+    return json_mode, command, (target_name if command == "run" else None), dry_run
+
+
+def _emit_json_payload(payload: dict, stream=None) -> None:
+    """Emit one JSON object and record that output was already written."""
+    global _json_emitted_in_run
+    _json_emitted_in_run = True
+    emit_json(payload, stream=stream)
+
+
+def _json_error_exit(
+    *,
+    command: str,
+    name: str | None,
+    dry_run: bool,
+    exit_code: int,
+    code: str,
+    message: str,
+    outcome: str = "failed",
+    members: list[dict] | None = None,
+    stream=None,
+) -> None:
+    _emit_json_payload(
+        build_envelope(
+            command=command,
+            name=name,
+            dry_run=dry_run,
+            outcome=outcome,
+            exit_code=exit_code,
+            error={"code": code, "message": message},
+            members=members or [],
+        ),
+        stream=stream,
+    )
+    raise click.exceptions.Exit(exit_code)
+
+
+def _load_config_manager(json_error_ctx: dict | None = None) -> ConfigManager:
     """Create a ConfigManager and exit 2 if any configuration file failed to load."""
     cm = ConfigManager()
     recovery_errors = getattr(cm, "recovery_errors", ())
     if recovery_errors:
+        if json_error_ctx is not None:
+            _json_error_exit(
+                command=json_error_ctx["command"],
+                name=json_error_ctx["name"],
+                dry_run=json_error_ctx["dry_run"],
+                exit_code=2,
+                code="invalid_config",
+                message="; ".join(recovery_errors),
+                stream=json_error_ctx["stream"],
+            )
         for err in recovery_errors:
             click.echo(f"❌  {err}")
         raise click.exceptions.Exit(2)
@@ -1155,16 +1251,72 @@ def profile_sort(sort_by, order, dry_run):
               help="Approve up to N planned file additions when blocked by the safety guard.")
 @click.option("--check", is_flag=True,
               help="Exit 3 if a dry run detects drift (requires --dry-run).")
-def run(profile, dry_run, no_report, backup_override, source, target, mapping, target_changelog, allow_removals, allow_adds, check):
+@click.option("--json", "json_output", is_flag=True,
+              help="Output exactly one JSON object on stdout; send all other messages to stderr.")
+def run(profile, dry_run, no_report, backup_override, source, target, mapping, target_changelog, allow_removals, allow_adds, check, json_output):
     """Run a sync job using a saved profile or suite.\n
     If the name matches a suite, all profiles in the suite are run in order
     and a single combined report is produced.\n
     Example: mcru run myproject --dry-run
     """
+    real_stdout = sys.stdout
+    json_ctx = {
+        "command": "run",
+        "name": profile,
+        "dry_run": dry_run,
+        "stream": real_stdout,
+    } if json_output else None
+    stdout_ctx = contextlib.redirect_stdout(sys.stderr) if json_output else contextlib.nullcontext()
+    with stdout_ctx:
+        _run_command(
+            profile=profile,
+            dry_run=dry_run,
+            no_report=no_report,
+            backup_override=backup_override,
+            source=source,
+            target=target,
+            mapping=mapping,
+            target_changelog=target_changelog,
+            allow_removals=allow_removals,
+            allow_adds=allow_adds,
+            check=check,
+            json_output=json_output,
+            json_ctx=json_ctx,
+            real_stdout=real_stdout,
+        )
+
+
+def _run_command(
+    *,
+    profile,
+    dry_run,
+    no_report,
+    backup_override,
+    source,
+    target,
+    mapping,
+    target_changelog,
+    allow_removals,
+    allow_adds,
+    check,
+    json_output,
+    json_ctx,
+    real_stdout,
+):
     if check and not dry_run:
+        if json_output:
+            _json_error_exit(
+                command="run",
+                name=profile,
+                dry_run=dry_run,
+                exit_code=2,
+                code="usage_error",
+                message="--check requires --dry-run.",
+                stream=real_stdout,
+            )
         raise click.UsageError("--check requires --dry-run.")
 
-    cm = _load_config_manager()
+    cm = _load_config_manager(json_error_ctx=json_ctx)
     gc = GlobalConfig()
     bm = BackupManager()
     
@@ -1181,18 +1333,54 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
     if config is None:
         suite = cm.get_suite(profile)
         if suite is None:
-            click.echo(f"❌  '{profile}' not found. "
-                       "Run 'mcru profile list' to see profiles or 'mcru suite list' for suites.")
+            msg = (
+                f"'{profile}' not found. "
+                "Run 'mcru profile list' to see profiles or 'mcru suite list' for suites."
+            )
+            if json_output:
+                _json_error_exit(
+                    command="run",
+                    name=profile,
+                    dry_run=dry_run,
+                    exit_code=2,
+                    code="not_found",
+                    message=msg,
+                    stream=real_stdout,
+                )
+            click.echo(f"❌  {msg}")
             raise click.exceptions.Exit(2)
 
         if allow_removals is not None or allow_adds is not None:
-            raise click.UsageError("--allow-removals and --allow-adds cannot be used with a suite.")
+            msg = "--allow-removals and --allow-adds cannot be used with a suite."
+            if json_output:
+                _json_error_exit(
+                    command="run",
+                    name=profile,
+                    dry_run=dry_run,
+                    exit_code=2,
+                    code="usage_error",
+                    message=msg,
+                    stream=real_stdout,
+                )
+            raise click.UsageError(msg)
 
         if (source or target) and len(suite["profiles"]) > 1:
-            click.echo(
-                "❌  BLOCKED (suite_override): --source and --target cannot be used on a suite "
+            msg = (
+                "BLOCKED (suite_override): --source and --target cannot be used on a suite "
                 "with more than one profile."
             )
+            if json_output:
+                _json_error_exit(
+                    command="run",
+                    name=profile,
+                    dry_run=dry_run,
+                    exit_code=4,
+                    code="suite_override",
+                    message=msg,
+                    outcome="blocked",
+                    stream=real_stdout,
+                )
+            click.echo(f"❌  {msg}")
             raise click.exceptions.Exit(4)
 
         mode_label = "DRY RUN" if dry_run else "LIVE"
@@ -1214,6 +1402,7 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
         target_clashes = _find_target_clashes(member_targets)
 
         runs = []
+        json_members = []
         skipped_members = []
         failed_members = []
         created_backup_ids: list[str] = []
@@ -1225,12 +1414,33 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
                 reason = f"BLOCKED (target_clash): Target overlaps with {others}"
                 click.echo(f"  ⚠️  {pname}: {reason} — skipping.")
                 skipped_members.append((pname, reason))
+                pcfg_clash = cm.get_profile(pname)
+                json_members.append(
+                    build_skipped_member(
+                        name=pname,
+                        source=(source or pcfg_clash["source"]) if pcfg_clash else source,
+                        target=(target or pcfg_clash["target"]) if pcfg_clash else target,
+                        mapping=(mapping or pcfg_clash.get("mapping_preset")) if pcfg_clash else mapping,
+                        code="target_clash",
+                        message=f"Target overlaps with {others}",
+                    )
+                )
                 continue
 
             pcfg = cm.get_profile(pname)
             if pcfg is None:
                 click.echo(f"  ⚠️  Profile '{pname}' not found — skipping.")
                 skipped_members.append((pname, "Profile not found"))
+                json_members.append(
+                    build_skipped_member(
+                        name=pname,
+                        source=source,
+                        target=target,
+                        mapping=mapping,
+                        code="profile_not_found",
+                        message="Profile not found",
+                    )
+                )
                 continue
 
             if source:
@@ -1240,8 +1450,19 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
 
             target_path = Path(pcfg["target"])
             if not target_path.exists():
-                click.echo(f"  ❌  {pname}: Target folder does not exist: {pcfg['target']} — skipping.")
-                skipped_members.append((pname, f"Target folder does not exist: {pcfg['target']}"))
+                msg = f"Target folder does not exist: {pcfg['target']}"
+                click.echo(f"  ❌  {pname}: {msg} — skipping.")
+                skipped_members.append((pname, msg))
+                json_members.append(
+                    build_skipped_member(
+                        name=pname,
+                        source=pcfg["source"],
+                        target=pcfg["target"],
+                        mapping=mapping or pcfg.get("mapping_preset"),
+                        code="missing_target",
+                        message=msg,
+                    )
+                )
                 continue
 
             active_mapping = mapping or pcfg.get("mapping_preset")
@@ -1251,6 +1472,16 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
                 except (FileNotFoundError, ValueError) as err:
                     click.echo(f"  ⚠️  Profile '{pname}' mapping error: {err} — skipping.")
                     skipped_members.append((pname, f"Mapping error: {err}"))
+                    json_members.append(
+                        build_skipped_member(
+                            name=pname,
+                            source=pcfg["source"],
+                            target=pcfg["target"],
+                            mapping=active_mapping,
+                            code="invalid_mapping",
+                            message=str(err),
+                        )
+                    )
                     continue
                 pcfg["mapping_preset"] = active_mapping
 
@@ -1270,6 +1501,16 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
             except (OSError, ValueError) as err:
                 click.echo(f"  ❌  Profile '{pname}' has invalid sync paths: {err} — skipping.")
                 skipped_members.append((pname, f"Invalid sync paths: {err}"))
+                json_members.append(
+                    build_skipped_member(
+                        name=pname,
+                        source=pcfg["source"],
+                        target=pcfg["target"],
+                        mapping=pcfg.get("mapping_preset"),
+                        code="invalid_paths",
+                        message=str(err),
+                    )
+                )
                 continue
 
             # Create backup in before_write only when the run is live and not blocked
@@ -1292,18 +1533,62 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
                 results = mcru.run(before_write=_suite_before_write if backup_enabled else None)
             except _BackupAborted:
                 skipped_members.append((pname, backup_state["reason"]))
+                json_members.append(
+                    build_skipped_member(
+                        name=pname,
+                        source=pcfg["source"],
+                        target=pcfg["target"],
+                        mapping=pcfg.get("mapping_preset"),
+                        code="backup_failed",
+                        message=backup_state["reason"] or "Backup failed",
+                        backup_id=backup_state["id"],
+                    )
+                )
                 for remaining_name in suite_members[idx + 1:]:
-                    skipped_members.append((remaining_name, f"Skipped after backup failure for {pname}"))
+                    rem_msg = f"Skipped after backup failure for {pname}"
+                    skipped_members.append((remaining_name, rem_msg))
+                    rem_cfg = cm.get_profile(remaining_name)
+                    json_members.append(
+                        build_skipped_member(
+                            name=remaining_name,
+                            source=(source or rem_cfg["source"]) if rem_cfg else source,
+                            target=(target or rem_cfg["target"]) if rem_cfg else target,
+                            mapping=(mapping or rem_cfg.get("mapping_preset")) if rem_cfg else mapping,
+                            code="backup_failed_abort",
+                            message=rem_msg,
+                        )
+                    )
                 break
             except SyncBlocked as err:
                 click.echo(f"  ⚠️  {pname}: BLOCKED ({err.code}): {err.message} — skipping.")
                 skipped_members.append((pname, f"BLOCKED ({err.code}): {err.message}"))
+                json_members.append(
+                    build_skipped_member(
+                        name=pname,
+                        source=pcfg["source"],
+                        target=pcfg["target"],
+                        mapping=pcfg.get("mapping_preset"),
+                        code=err.code,
+                        message=err.message,
+                    )
+                )
                 continue
             except (OSError, ValueError) as err:
                 click.echo(f"  ❌  {pname}: {err} — failed.")
                 failed_members.append((pname, str(err)))
                 if backup_state["id"]:
                     bm.finalize_backup(backup_state["id"], "failed")
+                json_members.append(
+                    build_failed_member(
+                        name=pname,
+                        source=pcfg["source"],
+                        target=pcfg["target"],
+                        mapping=pcfg.get("mapping_preset"),
+                        code="sync_failed",
+                        message=str(err),
+                        backup_id=backup_state["id"],
+                    )
+                )
                 continue
 
             backup_id = backup_state["id"]
@@ -1314,6 +1599,17 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
                 bm.finalize_backup(backup_id, "success" if run_outcome == "success" else "failed")
 
             runs.append((pname, pcfg, results))
+            json_members.append(
+                build_member(
+                    name=pname,
+                    source=pcfg["source"],
+                    target=pcfg["target"],
+                    mapping=pcfg.get("mapping_preset"),
+                    results=results,
+                    dry_run=dry_run,
+                    backup_id=backup_id,
+                )
+            )
 
             if (target_changelog or pcfg.get("target_changelog")) and not dry_run:
                 writer = TargetChangelogWriter(pcfg["target"], pname)
@@ -1331,7 +1627,8 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
             skipped_members=skipped_members,
             failed_members=failed_members,
         )
-        suite_reporter.print_summary()
+        if not json_output:
+            suite_reporter.print_summary()
 
         if not no_report:
             report_path = suite_reporter.save_report()
@@ -1344,6 +1641,19 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
         if changelog_profiles and not dry_run:
             click.echo(f"\n📋  Changelog updated for: {', '.join(changelog_profiles)}")
         exit_code = _suite_exit_code(runs, skipped_members, failed_members, dry_run, check)
+        if json_output:
+            _emit_json_payload(
+                build_envelope(
+                    command="run",
+                    name=profile,
+                    dry_run=dry_run,
+                    outcome=suite_json_outcome(json_members, len(skipped_members), len(failed_members)),
+                    exit_code=exit_code,
+                    error=None,
+                    members=json_members,
+                ),
+                stream=real_stdout,
+            )
         if exit_code != 0:
             raise click.exceptions.Exit(exit_code)
         return
@@ -1361,6 +1671,16 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
         try:
             config["mapping"] = cm.get_mapping_preset(active_mapping)
         except (FileNotFoundError, ValueError) as err:
+            if json_output:
+                _json_error_exit(
+                    command="run",
+                    name=profile,
+                    dry_run=dry_run,
+                    exit_code=2,
+                    code="invalid_mapping",
+                    message=str(err),
+                    stream=real_stdout,
+                )
             click.echo(f"❌  {err}")
             raise click.exceptions.Exit(2)
         config["mapping_preset"] = active_mapping
@@ -1379,7 +1699,18 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
 
     target_path = Path(config["target"])
     if not target_path.exists():
-        click.echo(f"❌  Target folder does not exist: {config['target']}")
+        msg = f"Target folder does not exist: {config['target']}"
+        if json_output:
+            _json_error_exit(
+                command="run",
+                name=profile,
+                dry_run=dry_run,
+                exit_code=1,
+                code="missing_target",
+                message=msg,
+                stream=real_stdout,
+            )
+        click.echo(f"❌  {msg}")
         raise click.exceptions.Exit(1)
 
     config["protected_files"] = cm.get_protected_files_for_target(
@@ -1390,6 +1721,16 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
     try:
         mcru = MCRU(config, dry_run=dry_run)
     except (OSError, ValueError) as err:
+        if json_output:
+            _json_error_exit(
+                command="run",
+                name=profile,
+                dry_run=dry_run,
+                exit_code=1,
+                code="invalid_paths",
+                message=str(err),
+                stream=real_stdout,
+            )
         click.echo(f"❌  Invalid sync paths: {err}")
         raise click.exceptions.Exit(1)
 
@@ -1411,19 +1752,63 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
             approve_adds=allow_adds,
             before_write=_single_before_write if backup_enabled else None,
         )
-    except _BackupAborted:
+    except _BackupAborted as err:
+        if json_output:
+            _json_error_exit(
+                command="run",
+                name=profile,
+                dry_run=dry_run,
+                exit_code=1,
+                code="backup_failed",
+                message=str(err),
+                stream=real_stdout,
+            )
         raise click.exceptions.Exit(1)
     except SyncBlocked as err:
-        reporter = Reporter(profile, config, err.results, dry_run=False, outcome="blocked")
-        reporter.print_summary()
+        reporter = Reporter(profile, config, err.results, dry_run=dry_run, outcome="blocked")
+        if not json_output:
+            reporter.print_summary()
         if not no_report:
             report_path = reporter.save_report()
             click.echo(f"\n📄  Report saved to: {report_path}")
+        if json_output:
+            member = build_member(
+                name=profile,
+                source=config["source"],
+                target=config["target"],
+                mapping=config.get("mapping_preset"),
+                results=err.results,
+                dry_run=dry_run,
+                reason_override={"code": err.code, "message": err.message},
+                outcome_override="blocked",
+            )
+            _emit_json_payload(
+                build_envelope(
+                    command="run",
+                    name=profile,
+                    dry_run=dry_run,
+                    outcome="blocked",
+                    exit_code=4,
+                    error={"code": err.code, "message": err.message},
+                    members=[member],
+                ),
+                stream=real_stdout,
+            )
         raise click.exceptions.Exit(4)
     except (OSError, ValueError) as err:
-        click.echo(f"❌  Sync failed: {err}")
         if backup_state["id"]:
             bm.finalize_backup(backup_state["id"], "failed")
+        if json_output:
+            _json_error_exit(
+                command="run",
+                name=profile,
+                dry_run=dry_run,
+                exit_code=1,
+                code="sync_failed",
+                message=str(err),
+                stream=real_stdout,
+            )
+        click.echo(f"❌  Sync failed: {err}")
         raise click.exceptions.Exit(1)
 
     backup_id = backup_state["id"]
@@ -1434,7 +1819,8 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
             bm.rotate_backups(max_backups, protect_ids={backup_id})
 
     reporter = Reporter(profile, config, results, dry_run=dry_run, outcome=outcome)
-    reporter.print_summary()
+    if not json_output:
+        reporter.print_summary()
 
     if not no_report:
         report_path = reporter.save_report()
@@ -1446,6 +1832,28 @@ def run(profile, dry_run, no_report, backup_override, source, target, mapping, t
             changelog_path = Path(config["target"]) / TargetChangelogWriter.CHANGELOG_FILENAME
             click.echo(f"\n📋  Changelog updated: {changelog_path}")
     exit_code = _result_exit_code(results, dry_run, check)
+    if json_output:
+        member = build_member(
+            name=profile,
+            source=config["source"],
+            target=config["target"],
+            mapping=config.get("mapping_preset"),
+            results=results,
+            dry_run=dry_run,
+            backup_id=backup_id,
+        )
+        _emit_json_payload(
+            build_envelope(
+                command="run",
+                name=profile,
+                dry_run=dry_run,
+                outcome=member["outcome"],
+                exit_code=exit_code,
+                error=None,
+                members=[member],
+            ),
+            stream=real_stdout,
+        )
     if exit_code != 0:
         raise click.exceptions.Exit(exit_code)
 
@@ -1615,14 +2023,66 @@ def suite_reorder(suite_name, profile_name, position):
               help="Approve up to N planned file additions when blocked by the safety guard.")
 @click.option("--check", is_flag=True,
               help="Exit 3 if a dry run detects drift (requires --dry-run).")
-def quick(source, target, dry_run, parser, mapping, backup_override, allow_removals, allow_adds, check):
+@click.option("--json", "json_output", is_flag=True,
+              help="Output exactly one JSON object on stdout; send all other messages to stderr.")
+def quick(source, target, dry_run, parser, mapping, backup_override, allow_removals, allow_adds, check, json_output):
     """Quick one-off compare without saving a profile.\n
     Example: mcru quick ./src ./dist --dry-run
     """
+    real_stdout = sys.stdout
+    json_ctx = {
+        "command": "quick",
+        "name": None,
+        "dry_run": dry_run,
+        "stream": real_stdout,
+    } if json_output else None
+    stdout_ctx = contextlib.redirect_stdout(sys.stderr) if json_output else contextlib.nullcontext()
+    with stdout_ctx:
+        _quick_command(
+            source=source,
+            target=target,
+            dry_run=dry_run,
+            parser=parser,
+            mapping=mapping,
+            backup_override=backup_override,
+            allow_removals=allow_removals,
+            allow_adds=allow_adds,
+            check=check,
+            json_output=json_output,
+            json_ctx=json_ctx,
+            real_stdout=real_stdout,
+        )
+
+
+def _quick_command(
+    *,
+    source,
+    target,
+    dry_run,
+    parser,
+    mapping,
+    backup_override,
+    allow_removals,
+    allow_adds,
+    check,
+    json_output,
+    json_ctx,
+    real_stdout,
+):
     if check and not dry_run:
+        if json_output:
+            _json_error_exit(
+                command="quick",
+                name=None,
+                dry_run=dry_run,
+                exit_code=2,
+                code="usage_error",
+                message="--check requires --dry-run.",
+                stream=real_stdout,
+            )
         raise click.UsageError("--check requires --dry-run.")
 
-    cm = _load_config_manager()
+    cm = _load_config_manager(json_error_ctx=json_ctx)
     gc = GlobalConfig()
     bm = BackupManager()
     backup_enabled = gc.get("backup.enabled", True)
@@ -1637,12 +2097,33 @@ def quick(source, target, dry_run, parser, mapping, backup_override, allow_remov
             config["mapping"] = cm.get_mapping_preset(mapping)
             config["mapping_preset"] = mapping
         except (FileNotFoundError, ValueError) as err:
+            if json_output:
+                _json_error_exit(
+                    command="quick",
+                    name=None,
+                    dry_run=dry_run,
+                    exit_code=2,
+                    code="invalid_mapping",
+                    message=str(err),
+                    stream=real_stdout,
+                )
             click.echo(f"❌  {err}")
             raise click.exceptions.Exit(2)
 
     target_path = Path(target)
     if not target_path.exists():
-        click.echo(f"❌  Target folder does not exist: {target}")
+        msg = f"Target folder does not exist: {target}"
+        if json_output:
+            _json_error_exit(
+                command="quick",
+                name=None,
+                dry_run=dry_run,
+                exit_code=1,
+                code="missing_target",
+                message=msg,
+                stream=real_stdout,
+            )
+        click.echo(f"❌  {msg}")
         raise click.exceptions.Exit(1)
 
     config["protected_files"] = cm.get_protected_files_for_target(target)
@@ -1650,6 +2131,16 @@ def quick(source, target, dry_run, parser, mapping, backup_override, allow_remov
     try:
         mcru = MCRU(config, dry_run=dry_run)
     except (OSError, ValueError) as err:
+        if json_output:
+            _json_error_exit(
+                command="quick",
+                name=None,
+                dry_run=dry_run,
+                exit_code=1,
+                code="invalid_paths",
+                message=str(err),
+                stream=real_stdout,
+            )
         click.echo(f"❌  Invalid sync paths: {err}")
         raise click.exceptions.Exit(1)
 
@@ -1670,16 +2161,60 @@ def quick(source, target, dry_run, parser, mapping, backup_override, allow_remov
             approve_adds=allow_adds,
             before_write=_quick_before_write if backup_enabled else None,
         )
-    except _BackupAborted:
+    except _BackupAborted as err:
+        if json_output:
+            _json_error_exit(
+                command="quick",
+                name=None,
+                dry_run=dry_run,
+                exit_code=1,
+                code="backup_failed",
+                message=str(err),
+                stream=real_stdout,
+            )
         raise click.exceptions.Exit(1)
     except SyncBlocked as err:
-        reporter = Reporter("quick-run", config, err.results, dry_run=False, outcome="blocked")
-        reporter.print_summary()
+        reporter = Reporter("quick-run", config, err.results, dry_run=dry_run, outcome="blocked")
+        if not json_output:
+            reporter.print_summary()
+        if json_output:
+            member = build_member(
+                name="quick-run",
+                source=config["source"],
+                target=config["target"],
+                mapping=config.get("mapping_preset"),
+                results=err.results,
+                dry_run=dry_run,
+                reason_override={"code": err.code, "message": err.message},
+                outcome_override="blocked",
+            )
+            _emit_json_payload(
+                build_envelope(
+                    command="quick",
+                    name=None,
+                    dry_run=dry_run,
+                    outcome="blocked",
+                    exit_code=4,
+                    error={"code": err.code, "message": err.message},
+                    members=[member],
+                ),
+                stream=real_stdout,
+            )
         raise click.exceptions.Exit(4)
     except (OSError, ValueError) as err:
-        click.echo(f"❌  Sync failed: {err}")
         if backup_state["id"]:
             bm.finalize_backup(backup_state["id"], "failed")
+        if json_output:
+            _json_error_exit(
+                command="quick",
+                name=None,
+                dry_run=dry_run,
+                exit_code=1,
+                code="sync_failed",
+                message=str(err),
+                stream=real_stdout,
+            )
+        click.echo(f"❌  Sync failed: {err}")
         raise click.exceptions.Exit(1)
     backup_id = backup_state["id"]
     outcome = _result_outcome(results)
@@ -1688,8 +2223,31 @@ def quick(source, target, dry_run, parser, mapping, backup_override, allow_remov
         if outcome == "success":
             bm.rotate_backups(max_backups, protect_ids={backup_id})
     reporter = Reporter("quick-run", config, results, dry_run=dry_run, outcome=outcome)
-    reporter.print_summary()
+    if not json_output:
+        reporter.print_summary()
     exit_code = _result_exit_code(results, dry_run, check)
+    if json_output:
+        member = build_member(
+            name="quick-run",
+            source=config["source"],
+            target=config["target"],
+            mapping=config.get("mapping_preset"),
+            results=results,
+            dry_run=dry_run,
+            backup_id=backup_id,
+        )
+        _emit_json_payload(
+            build_envelope(
+                command="quick",
+                name=None,
+                dry_run=dry_run,
+                outcome=member["outcome"],
+                exit_code=exit_code,
+                error=None,
+                members=[member],
+            ),
+            stream=real_stdout,
+        )
     if exit_code != 0:
         raise click.exceptions.Exit(exit_code)
 
@@ -1925,10 +2483,78 @@ def backup_prune(keep, pinned, dry_run):
 
 def main():
     """Run the CLI with lossless escapes for characters a stream cannot encode."""
+    global _json_emitted_in_run
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="backslashreplace")
-    cli()
+
+    argv = sys.argv[1:]
+    json_mode, cmd_name, target_name, dry_run = _detect_json_invocation(argv)
+    if not json_mode:
+        cli()
+        return
+
+    _json_emitted_in_run = False
+    try:
+        result = cli.main(args=argv, standalone_mode=False)
+    except click.exceptions.Exit as exc:
+        if exc.exit_code != 0 and not _json_emitted_in_run:
+            _emit_json_payload(
+                build_envelope(
+                    command=cmd_name or "run",
+                    name=target_name,
+                    dry_run=dry_run,
+                    outcome="failed",
+                    exit_code=exc.exit_code,
+                    error={"code": "exit", "message": f"Exited with code {exc.exit_code}"},
+                    members=[],
+                )
+            )
+        raise SystemExit(exc.exit_code)
+    except click.ClickException as exc:
+        code = exc.exit_code
+        _emit_json_payload(
+            build_envelope(
+                command=cmd_name or "run",
+                name=target_name,
+                dry_run=dry_run,
+                outcome="failed",
+                exit_code=code,
+                error={"code": "usage_error", "message": exc.format_message()},
+                members=[],
+            )
+        )
+        raise SystemExit(code)
+    except SystemExit:
+        raise
+    except Exception as exc:
+        _emit_json_payload(
+            build_envelope(
+                command=cmd_name or "run",
+                name=target_name,
+                dry_run=dry_run,
+                outcome="failed",
+                exit_code=1,
+                error={"code": "internal_error", "message": str(exc)},
+                members=[],
+            )
+        )
+        raise SystemExit(1)
+
+    if isinstance(result, int) and result != 0:
+        if not _json_emitted_in_run:
+            _emit_json_payload(
+                build_envelope(
+                    command=cmd_name or "run",
+                    name=target_name,
+                    dry_run=dry_run,
+                    outcome="failed",
+                    exit_code=result,
+                    error={"code": "exit", "message": f"Exited with code {result}"},
+                    members=[],
+                )
+            )
+        raise SystemExit(result)
 
 
 if __name__ == "__main__":

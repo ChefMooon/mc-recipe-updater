@@ -8,12 +8,20 @@ Classes:
   Reporter           - single-profile report
   SuiteReporter      - combined report for a suite (list of profile runs)
   ProfileListFormatter - formats profile configuration list as ASCII cards
+  TargetChangelogWriter - prepends Markdown entries to target CHANGELOG.md
+
+JSON output helpers (schema v1) are provided for ``mcru run --json`` and
+``mcru quick --json``; non-ASCII paths are serialized with ``ensure_ascii=True``
+so piped stdout always round-trips losslessly regardless of console encoding.
 """
 
 import click
+import json
 import shutil
+import sys
 from datetime import datetime
 from pathlib import Path
+from typing import Any, TextIO
 
 REPORTS_DIR = Path.home() / ".mcru" / "reports"
 REPORT_OUTCOMES = {"success", "partial", "failed", "cancelled", "blocked"}
@@ -761,3 +769,246 @@ class TargetChangelogWriter:
         content = new_entry + ("\n" + existing if existing else "")
         changelog_path.write_text(content, encoding="utf-8")
         return True
+
+
+# ──────────────────────────────────────────────
+# Structured JSON Output (schema v1)
+# ──────────────────────────────────────────────
+
+JSON_SCHEMA_VERSION = 1
+
+JSON_COUNT_KEYS = (
+    "added",
+    "updated",
+    "removed",
+    "unchanged",
+    "protected",
+    "dirs_added",
+    "dirs_removed",
+    "errors",
+)
+
+JSON_DRIFT_KEYS = ("added", "updated", "removed", "dirs_added", "dirs_removed")
+
+
+def empty_counts() -> dict[str, int]:
+    """Return a zeroed counts dictionary."""
+    return {key: 0 for key in JSON_COUNT_KEYS}
+
+
+def counts_from_results(results: dict[str, Any]) -> dict[str, int]:
+    """Build a counts dictionary from a single sync result mapping."""
+    return {key: len(results.get(key, [])) for key in JSON_COUNT_KEYS}
+
+
+def sum_counts(members: list[dict[str, Any]]) -> dict[str, int]:
+    """Sum member count dictionaries into top-level totals."""
+    totals = empty_counts()
+    for member in members:
+        mcounts = member.get("counts") or {}
+        for key in JSON_COUNT_KEYS:
+            totals[key] += int(mcounts.get(key, 0))
+    return totals
+
+
+def has_drift(results: dict[str, Any]) -> bool:
+    """Return True if a result contains any add, update, removal, or dir change."""
+    return any(results.get(key) for key in JSON_DRIFT_KEYS)
+
+
+def _normalize_json_errors(errors: list[Any]) -> list[Any]:
+    normalized = []
+    for err in errors:
+        if isinstance(err, tuple):
+            normalized.append(list(err))
+        else:
+            normalized.append(err)
+    return normalized
+
+
+def _blocked_reason(results: dict[str, Any]) -> dict[str, str] | None:
+    blocked = results.get("blocked")
+    if isinstance(blocked, dict):
+        return {
+            "code": str(blocked.get("code", "blocked")),
+            "message": str(blocked.get("message", "")),
+        }
+    return None
+
+
+def member_outcome_from_results(results: dict[str, Any], dry_run: bool) -> str:
+    """Classify a single member's JSON outcome."""
+    if results.get("blocked"):
+        return "blocked"
+    rollback_complete = results.get("rollback_complete")
+    if rollback_complete is False:
+        return "partial"
+    if rollback_complete is True:
+        return "failed"
+    if results.get("errors"):
+        return "partial" if has_drift(results) else "failed"
+    if has_drift(results):
+        return "drift" if dry_run else "applied"
+    return "in_sync"
+
+
+def suite_json_outcome(
+    members: list[dict[str, Any]],
+    skipped_count: int,
+    failed_count: int,
+) -> str:
+    """Classify a suite's top-level JSON outcome."""
+    if any(
+        (m.get("rollback") or {}).get("complete") is False
+        or m.get("outcome") == "partial"
+        for m in members
+    ):
+        return "partial"
+    if skipped_count or failed_count:
+        has_ok = any(m.get("outcome") in ("in_sync", "drift", "applied") for m in members)
+        return "partial" if has_ok else "failed"
+    if any(m.get("outcome") == "failed" for m in members):
+        return "failed"
+    if not members:
+        return "failed"
+    if any(m.get("outcome") == "blocked" for m in members):
+        return "blocked"
+    if any(m.get("outcome") == "drift" for m in members):
+        return "drift"
+    if any(m.get("outcome") == "applied" for m in members):
+        return "applied"
+    return "in_sync"
+
+
+def build_member(
+    *,
+    name: str,
+    source: str | None,
+    target: str | None,
+    mapping: str | None,
+    results: dict[str, Any],
+    dry_run: bool,
+    backup_id: str | None = None,
+    reason_override: dict[str, str] | None = None,
+    outcome_override: str | None = None,
+) -> dict[str, Any]:
+    """Build a JSON member object from a sync result dictionary."""
+    reason = reason_override if reason_override is not None else _blocked_reason(results)
+    outcome = outcome_override or member_outcome_from_results(results, dry_run)
+    return {
+        "name": name,
+        "source": source,
+        "target": target,
+        "mapping": mapping,
+        "outcome": outcome,
+        "reason": reason,
+        "categories": list(results.get("categories", [])),
+        "counts": counts_from_results(results),
+        "added": list(results.get("added", [])),
+        "updated": list(results.get("updated", [])),
+        "removed": list(results.get("removed", [])),
+        "dirs_added": list(results.get("dirs_added", [])),
+        "dirs_removed": list(results.get("dirs_removed", [])),
+        "protected": list(results.get("protected", [])),
+        "errors": _normalize_json_errors(results.get("errors", [])),
+        "backup_id": backup_id,
+        "rollback": {
+            "complete": results.get("rollback_complete"),
+            "recovery_path": results.get("recovery_path"),
+        },
+    }
+
+
+def build_skipped_member(
+    *,
+    name: str,
+    source: str | None,
+    target: str | None,
+    mapping: str | None,
+    code: str,
+    message: str,
+    backup_id: str | None = None,
+) -> dict[str, Any]:
+    """Build a JSON member object for a skipped suite member."""
+    return {
+        "name": name,
+        "source": source,
+        "target": target,
+        "mapping": mapping,
+        "outcome": "skipped",
+        "reason": {"code": code, "message": message},
+        "categories": [],
+        "counts": empty_counts(),
+        "added": [],
+        "updated": [],
+        "removed": [],
+        "dirs_added": [],
+        "dirs_removed": [],
+        "protected": [],
+        "errors": [],
+        "backup_id": backup_id,
+        "rollback": {"complete": None, "recovery_path": None},
+    }
+
+
+def build_failed_member(
+    *,
+    name: str,
+    source: str | None,
+    target: str | None,
+    mapping: str | None,
+    code: str,
+    message: str,
+    backup_id: str | None = None,
+) -> dict[str, Any]:
+    """Build a JSON member object for a member that raised before returning results."""
+    return {
+        "name": name,
+        "source": source,
+        "target": target,
+        "mapping": mapping,
+        "outcome": "failed",
+        "reason": {"code": code, "message": message},
+        "categories": [],
+        "counts": empty_counts(),
+        "added": [],
+        "updated": [],
+        "removed": [],
+        "dirs_added": [],
+        "dirs_removed": [],
+        "protected": [],
+        "errors": [[name, message]],
+        "backup_id": backup_id,
+        "rollback": {"complete": None, "recovery_path": None},
+    }
+
+
+def build_envelope(
+    *,
+    command: str,
+    name: str | None,
+    dry_run: bool,
+    outcome: str,
+    exit_code: int,
+    error: dict[str, str] | None,
+    members: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Build the top-level JSON envelope."""
+    return {
+        "schema_version": JSON_SCHEMA_VERSION,
+        "command": command,
+        "name": name,
+        "dry_run": bool(dry_run),
+        "outcome": outcome,
+        "exit_code": int(exit_code),
+        "error": error,
+        "counts": sum_counts(members),
+        "members": members,
+    }
+
+
+def emit_json(payload: dict[str, Any], stream: TextIO | None = None) -> None:
+    """Write exactly one JSON object line to ``stream`` (defaults to ``sys.stdout``)."""
+    out = stream if stream is not None else sys.stdout
+    out.write(json.dumps(payload, ensure_ascii=True) + "\n")
+    out.flush()
